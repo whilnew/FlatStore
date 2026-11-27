@@ -1,3 +1,4 @@
+pub mod appstream;
 pub mod model;
 
 use thiserror::Error;
