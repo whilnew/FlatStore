@@ -152,7 +152,13 @@ fn format_list_item(entry: &AppEntry, row_width: usize) -> ListItem<'static> {
         .map(|i| i.version.as_str())
         .or(entry.latest_version.as_deref())
         .filter(|v| !v.is_empty())
-        .map(|v| format!(" v{v}"))
+        .map(|v| {
+            if v.starts_with('v') || v.starts_with('V') {
+                format!(" {v}")
+            } else {
+                format!(" v{v}")
+            }
+        })
         .unwrap_or_default();
     let right_tag = format!(" {} · {}{}", entry.remote, entry.scope.short_label(), version_part);
 
