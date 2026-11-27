@@ -93,6 +93,10 @@ impl TuiApp {
         &self.status_message
     }
 
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     pub fn total_count(&self) -> usize {
         self.apps.len()
     }

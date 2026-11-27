@@ -26,12 +26,13 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
 }
 
 fn render_browse(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
+    let footer_height = if app.warnings().is_empty() { 2 } else { 3 };
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(5),
-            Constraint::Length(2),
+            Constraint::Length(footer_height),
         ])
         .split(area);
 
@@ -126,16 +127,27 @@ fn render_browse(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
         frame.render_stateful_widget(list, outer[1], app.list_state_mut());
     }
 
-    let footer = Paragraph::new(vec![
-        Line::from(Span::styled(
-            app.status_message(),
-            Style::default().fg(Color::Cyan),
-        )),
-        Line::from(Span::styled(
-            "/: Search  Esc: Clear  Tab: Filter  j/k: Move  Enter: Details  r: Refresh  q: Quit",
-            Style::default().fg(Color::DarkGray),
-        )),
-    ]);
+    let mut footer_lines = vec![Line::from(Span::styled(
+        app.status_message(),
+        Style::default().fg(Color::Cyan),
+    ))];
+    if let Some(first_warn) = app.warnings().first() {
+        let extra = app.warnings().len().saturating_sub(1);
+        let suffix = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        footer_lines.push(Line::from(Span::styled(
+            format!("Warning: {first_warn}{suffix}"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    footer_lines.push(Line::from(Span::styled(
+        "/: Search  Esc: Clear  Tab: Filter  j/k: Move  Enter: Details  r: Refresh  q: Quit",
+        Style::default().fg(Color::DarkGray),
+    )));
+    let footer = Paragraph::new(footer_lines);
     frame.render_widget(footer, outer[2]);
 }
 
@@ -443,5 +455,20 @@ mod tests {
         let detail_txt = buffer_text(&terminal);
         assert!(detail_txt.contains("app.zen_browser.zen"));
         assert!(detail_txt.contains("Full description"));
+    }
+
+    #[test]
+    fn ui_displays_worker_warnings_when_present() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut app = TuiApp::new();
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: vec![],
+            remotes: vec![],
+            warnings: vec!["corrupt /tmp/bad.xml.gz".into()],
+        });
+
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let txt = buffer_text(&terminal);
+        assert!(txt.contains("corrupt /tmp/bad.xml.gz"), "buffer:\n{txt}");
     }
 }

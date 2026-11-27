@@ -36,9 +36,12 @@ pub enum WorkerEvent {
     CatalogFailed(String),
 }
 
+/// Catalog payload returned by [`CatalogBackend::load_catalog`].
+pub type CatalogLoadResult = Result<(Vec<AppEntry>, Vec<RemoteInfo>, Vec<String>), String>;
+
 /// Abstraction over catalog and permission loading for deterministic testing.
 pub trait CatalogBackend: Send + 'static {
-    fn load_catalog(&self) -> Result<(Vec<AppEntry>, Vec<RemoteInfo>, Vec<String>), String>;
+    fn load_catalog(&self) -> CatalogLoadResult;
     fn inspect_permissions(
         &self,
         app_id: &str,
@@ -51,7 +54,7 @@ pub trait CatalogBackend: Send + 'static {
 pub struct SystemBackend;
 
 impl CatalogBackend for SystemBackend {
-    fn load_catalog(&self) -> Result<(Vec<AppEntry>, Vec<RemoteInfo>, Vec<String>), String> {
+    fn load_catalog(&self) -> CatalogLoadResult {
         let roots = default_roots();
         let (appstream_apps, mut warnings) =
             load_appstream_catalog(&roots, std::env::consts::ARCH);

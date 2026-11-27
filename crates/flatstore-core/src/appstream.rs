@@ -143,6 +143,7 @@ enum LangKind {
 struct ComponentBuilder {
     active: bool,
     id: String,
+    bundle_app_id: Option<String>,
     name: Option<String>,
     name_is_default: bool,
     summary: Option<String>,
@@ -162,15 +163,19 @@ struct ComponentBuilder {
 
 impl ComponentBuilder {
     fn into_app_entry(self, remote: &str, scope: InstallScope) -> Option<AppEntry> {
-        if !self.active || self.id.is_empty() {
+        let id = self
+            .bundle_app_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.id);
+        if !self.active || id.is_empty() {
             return None;
         }
         let name = self
             .name
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.id.clone());
+            .unwrap_or_else(|| id.clone());
         Some(AppEntry {
-            id: self.id,
+            id,
             name,
             summary: self.summary.unwrap_or_default(),
             description: self.description.unwrap_or_default(),
@@ -198,6 +203,7 @@ enum ActiveField {
     License,
     Homepage,
     Category,
+    Bundle,
     Icon(u8),
 }
 
@@ -309,6 +315,8 @@ pub fn parse_appstream_reader<R: BufRead>(
                             if let Some(rt) = attr_string(e, b"runtime") {
                                 comp.runtime = Some(rt);
                             }
+                            text_buf.clear();
+                            active_field = Some((ActiveField::Bundle, depth));
                         }
                         (3, b"icon") if attr_eq(e, b"type", b"cached") => {
                             let score = icon_priority(e);
@@ -373,13 +381,13 @@ pub fn parse_appstream_reader<R: BufRead>(
                     if depth == field_depth {
                         finish_field(&mut comp, field, &text_buf, &desc_buf);
                         active_field = None;
-                    } else if matches!(field, ActiveField::Description(_)) {
-                        if tag_bytes == b"p" || tag_bytes == b"li" || tag_bytes == b"ul" {
-                            let trimmed_len = desc_buf.trim_end_matches(' ').len();
-                            desc_buf.truncate(trimmed_len);
-                            if !desc_buf.is_empty() && !desc_buf.ends_with('\n') {
-                                desc_buf.push('\n');
-                            }
+                    } else if matches!(field, ActiveField::Description(_))
+                        && (tag_bytes == b"p" || tag_bytes == b"li" || tag_bytes == b"ul")
+                    {
+                        let trimmed_len = desc_buf.trim_end_matches(' ').len();
+                        desc_buf.truncate(trimmed_len);
+                        if !desc_buf.is_empty() && !desc_buf.ends_with('\n') {
+                            desc_buf.push('\n');
                         }
                     }
                 }
@@ -473,6 +481,13 @@ fn finish_field(comp: &mut ComponentBuilder, field: ActiveField, text_buf: &str,
         ActiveField::Category => {
             if !trimmed.is_empty() && !comp.categories.iter().any(|c| c == trimmed) {
                 comp.categories.push(trimmed.to_string());
+            }
+        }
+        ActiveField::Bundle => {
+            if let Some(rest) = trimmed.strip_prefix("app/") {
+                if let Some(app_id) = rest.split('/').next().filter(|s| !s.is_empty()) {
+                    comp.bundle_app_id = Some(app_id.to_string());
+                }
             }
         }
         ActiveField::Icon(score) => {
@@ -743,5 +758,30 @@ mod tests {
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "Second");
         assert_eq!(apps[0].summary, "Better");
+    }
+
+    #[test]
+    fn uses_flatpak_bundle_id_when_appstream_id_has_legacy_desktop_suffix() {
+        let xml = r#"<components>
+  <component type="desktop-application">
+    <id>com.github.wwmm.easyeffects.desktop</id>
+    <name>Easy Effects</name>
+    <bundle type="flatpak" runtime="org.freedesktop.Platform/x86_64/25.08">app/com.github.wwmm.easyeffects/x86_64/stable</bundle>
+  </component>
+  <component type="desktop-application">
+    <id>com.bitwarden.desktop</id>
+    <name>Bitwarden</name>
+    <bundle type="flatpak" runtime="org.freedesktop.Platform/x86_64/25.08">app/com.bitwarden.desktop/x86_64/stable</bundle>
+  </component>
+</components>"#;
+        let apps = parse_appstream_reader(BufReader::new(xml.as_bytes()), "flathub", InstallScope::System)
+            .expect("should parse");
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].id, "com.github.wwmm.easyeffects");
+        assert_eq!(
+            apps[0].runtime.as_deref(),
+            Some("org.freedesktop.Platform/x86_64/25.08")
+        );
+        assert_eq!(apps[1].id, "com.bitwarden.desktop");
     }
 }
