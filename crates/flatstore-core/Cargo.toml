@@ -1,0 +1,13 @@
+[package]
+name = "flatstore-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+quick-xml.workspace = true
+flate2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

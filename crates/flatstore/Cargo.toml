@@ -1,0 +1,12 @@
+[package]
+name = "flatstore"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+flatstore-core = { path = "../flatstore-core" }
+flatstore-tui = { path = "../flatstore-tui" }
+flatstore-gui = { path = "../flatstore-gui" }
+anyhow.workspace = true
+clap.workspace = true

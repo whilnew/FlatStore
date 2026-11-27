@@ -1,0 +1,11 @@
+[package]
+name = "flatstore-tui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+flatstore-core = { path = "../flatstore-core" }
+anyhow.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
