@@ -1,4 +1,6 @@
 pub mod appstream;
+pub mod catalog;
+pub mod flatpak_cli;
 pub mod model;
 
 use thiserror::Error;
