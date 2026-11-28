@@ -15,31 +15,15 @@ pub struct IconPlacement {
     pub area: Rect,
 }
 
-/// Detects whether the current process is running inside Kitty from environment variables.
+/// Detects whether the current process is running inside Kitty via `KITTY_WINDOW_ID`.
 pub fn detect_kitty() -> bool {
     let kitty_window_id = std::env::var("KITTY_WINDOW_ID").ok();
-    let term = std::env::var("TERM").ok();
-    let term_program = std::env::var("TERM_PROGRAM").ok();
-    detect_kitty_from_env(
-        kitty_window_id.as_deref(),
-        term.as_deref(),
-        term_program.as_deref(),
-    )
+    detect_kitty_window_id(kitty_window_id.as_deref())
 }
 
-/// Pure helper checking Kitty environment variables.
-pub fn detect_kitty_from_env(
-    kitty_window_id: Option<&str>,
-    term: Option<&str>,
-    term_program: Option<&str>,
-) -> bool {
-    if kitty_window_id.is_some_and(|v| !v.is_empty()) {
-        return true;
-    }
-    if term.is_some_and(|v| v == "xterm-kitty" || v.starts_with("xterm-kitty-")) {
-        return true;
-    }
-    term_program.is_some_and(|v| v.eq_ignore_ascii_case("kitty"))
+/// Pure helper checking non-empty `KITTY_WINDOW_ID`.
+pub fn detect_kitty_window_id(kitty_window_id: Option<&str>) -> bool {
+    kitty_window_id.is_some_and(|v| !v.is_empty())
 }
 
 /// Encodes raw PNG bytes into chunked Kitty `a=t,f=100` transmit APC sequences.
@@ -194,21 +178,11 @@ mod tests {
     use ratatui::layout::Rect;
 
     #[test]
-    fn detects_kitty_from_env_vars_only() {
-        assert!(detect_kitty_from_env(Some("1"), Some("xterm-256color"), None));
-        assert!(detect_kitty_from_env(None, Some("xterm-kitty"), None));
-        assert!(detect_kitty_from_env(None, Some("xterm-kitty-direct"), None));
-        assert!(detect_kitty_from_env(
-            None,
-            Some("xterm-256color"),
-            Some("kitty")
-        ));
-        assert!(!detect_kitty_from_env(
-            Some(""),
-            Some("xterm-256color"),
-            Some("Alacritty")
-        ));
-        assert!(!detect_kitty_from_env(None, Some("wezterm"), None));
+    fn detects_kitty_solely_from_kitty_window_id() {
+        assert!(detect_kitty_window_id(Some("1")));
+        assert!(detect_kitty_window_id(Some("42")));
+        assert!(!detect_kitty_window_id(None));
+        assert!(!detect_kitty_window_id(Some("")));
     }
 
     #[test]

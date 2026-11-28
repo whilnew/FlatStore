@@ -25,7 +25,7 @@ Bổ sung nhiều kiểu hiển thị danh mục trong `flatstore-tui` kèm bả
 * Thêm `AppEntry::resolve_icon_path(&self) -> Option<PathBuf>` kiểm tra `icons/64x64/<icon_name>` rồi `icons/128x128/<icon_name>` theo yêu cầu (lazy, chỉ kiểm tra file đĩa cho các ô đang hiển thị trên màn hình).
 
 ### 3.2. Nhận diện Kitty & Truyền ảnh (`flatstore-tui/src/kitty.rs`)
-* `detect_kitty()`: trả về `true` nếu `KITTY_WINDOW_ID` khác rỗng, hoặc `TERM` là `xterm-kitty` / bắt đầu bằng `xterm-kitty-`, hoặc `TERM_PROGRAM` là `kitty` (không phân biệt hoa thường).
+* `detect_kitty()`: chỉ kiểm tra biến môi trường `KITTY_WINDOW_ID` tồn tại và khác rỗng (không phụ thuộc `TERM` hay `TERM_PROGRAM`).
 * **Giao thức Kitty Graphics Protocol:**
   * Truyền PNG qua chunk base64 4096 byte với `a=t,f=100,t=d,i=<id>,q=2` (`q=2` tắt phản hồi APC để không nhiễu stdin `crossterm`).
   * Mỗi khung vẽ `IconGrid`: gửi `\x1b_Ga=d,d=a,q=2\x1b\\` xóa các placement cũ trên màn hình (nhưng giữ ảnh đã truyền trong bộ nhớ Kitty qua cache LRU tối đa 256 ảnh), rồi đặt lại từng ô đang hiển thị bằng `SetCursorPosition` + `\x1b_Ga=p,i=<id>,p=1,c=<cols>,r=<rows>,C=1,q=2\x1b\\` (`C=1` giữ nguyên vị trí con trỏ).
