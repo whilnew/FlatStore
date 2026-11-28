@@ -18,17 +18,37 @@ struct RankEntry<'a> {
 /// then name ascending. Non-empty queries preserve relevance tiers first and apply the same
 /// downloads/verified/name order within each tier.
 pub fn filter_apps(apps: &[AppEntry], query: &str, mode: FilterMode) -> Vec<usize> {
+    filter_apps_with_category(apps, query, mode, None)
+}
+
+/// Filters and ranks indices into `apps`, optionally restricting to an AppStream category.
+pub fn filter_apps_with_category(
+    apps: &[AppEntry],
+    query: &str,
+    mode: FilterMode,
+    category: Option<&str>,
+) -> Vec<usize> {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(|t| t.to_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
+    let cat_lc = category.map(|c| c.trim().to_lowercase()).filter(|c| !c.is_empty());
 
     let mut ranked: Vec<RankEntry<'_>> = Vec::new();
 
     for (idx, app) in apps.iter().enumerate() {
         if mode == FilterMode::Installed && app.installed.is_none() {
             continue;
+        }
+        if let Some(ref wanted_cat) = cat_lc {
+            let has_cat = app
+                .categories
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(wanted_cat));
+            if !has_cat {
+                continue;
+            }
         }
 
         let name_lc = app.name.to_lowercase();
@@ -194,6 +214,36 @@ mod tests {
         assert_eq!(
             filter_apps(&apps, "zen", FilterMode::All),
             vec![3, 2, 4]
+        );
+    }
+
+    #[test]
+    fn filter_apps_with_category_filters_case_insensitively_and_preserves_popularity() {
+        let mut g1 = entry("org.game.One", "GameOne", "Fun", false);
+        g1.categories = vec!["Game".into(), "ActionGame".into()];
+        g1.monthly_downloads = Some(100);
+
+        let mut g2 = entry("org.game.Two", "GameTwo", "More fun", false);
+        g2.categories = vec!["Game".into()];
+        g2.monthly_downloads = Some(500);
+
+        let mut dev = entry("org.dev.Ide", "Code", "Editor", true);
+        dev.categories = vec!["Development".into()];
+        dev.monthly_downloads = Some(9_000);
+
+        let apps = vec![g1, g2, dev];
+
+        assert_eq!(
+            filter_apps_with_category(&apps, "", FilterMode::All, Some("game")),
+            vec![1, 0]
+        );
+        assert_eq!(
+            filter_apps_with_category(&apps, "one", FilterMode::All, Some("Game")),
+            vec![0]
+        );
+        assert_eq!(
+            filter_apps_with_category(&apps, "", FilterMode::Installed, Some("Game")),
+            Vec::<usize>::new()
         );
     }
 }

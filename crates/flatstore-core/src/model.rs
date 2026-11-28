@@ -155,6 +155,144 @@ pub enum FilterMode {
     Installed,
 }
 
+/// Pending Flatpak application update record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingUpdate {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub origin: String,
+    pub scope: InstallScope,
+}
+
+/// Unused Flatpak runtime or extension reported by `flatpak uninstall --unused`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnusedRef {
+    pub ref_id: String,
+    pub name: String,
+    pub scope: InstallScope,
+}
+
+/// Asynchronous lifecycle operation queued onto `flatstore-ops`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LifecycleOp {
+    Install {
+        app_id: String,
+        remote: String,
+        scope: InstallScope,
+    },
+    Uninstall {
+        app_id: String,
+        scope: InstallScope,
+        delete_data: bool,
+    },
+    UpdateAll,
+    CleanUnused,
+}
+
+impl LifecycleOp {
+    /// Returns the application ID if this operation targets a single application.
+    pub fn target_app_id(&self) -> Option<&str> {
+        match self {
+            Self::Install { app_id, .. } | Self::Uninstall { app_id, .. } => Some(app_id),
+            Self::UpdateAll | Self::CleanUnused => None,
+        }
+    }
+
+    /// Short human-readable action tag for UI badges and queue cards.
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Install { scope, .. } => format!("Install ({})", scope.short_label()),
+            Self::Uninstall {
+                scope,
+                delete_data: false,
+                ..
+            } => format!("Uninstall ({})", scope.short_label()),
+            Self::Uninstall {
+                scope,
+                delete_data: true,
+                ..
+            } => format!("Uninstall ({}, +data)", scope.short_label()),
+            Self::UpdateAll => "Update All".into(),
+            Self::CleanUnused => "Clean Unused".into(),
+        }
+    }
+}
+
+/// Logical grouping for Flatpak override switches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OverrideGroup {
+    NetworkIpc,
+    DisplayAudio,
+    Hardware,
+    Filesystems,
+}
+
+impl OverrideGroup {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::NetworkIpc => "Network & IPC",
+            Self::DisplayAudio => "Display & Audio",
+            Self::Hardware => "Hardware",
+            Self::Filesystems => "Filesystems",
+        }
+    }
+}
+
+/// Three-state Flatpak permission override setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverrideState {
+    Default,
+    Allow,
+    Deny,
+}
+
+impl OverrideState {
+    /// Cycles `Default -> Allow -> Deny -> Default`.
+    pub fn cycle_next(self) -> Self {
+        match self {
+            Self::Default => Self::Allow,
+            Self::Allow => Self::Deny,
+            Self::Deny => Self::Default,
+        }
+    }
+
+    /// Cycles backwards `Default -> Deny -> Allow -> Default`.
+    pub fn cycle_prev(self) -> Self {
+        match self {
+            Self::Default => Self::Deny,
+            Self::Allow => Self::Default,
+            Self::Deny => Self::Allow,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Allow => "Allow",
+            Self::Deny => "Deny",
+        }
+    }
+}
+
+/// Built-in 3-state permission toggle row derived from manifest defaults and user overrides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverrideSwitch {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub group: OverrideGroup,
+    pub token: &'static str,
+    pub base_allowed: bool,
+    pub state: OverrideState,
+}
+
+/// Requested state update for one known override switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverrideChange {
+    pub key: &'static str,
+    pub state: OverrideState,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +346,39 @@ mod tests {
         let p64 = icons.join("64x64/app.test.App.png");
         std::fs::write(&p64, b"png64").unwrap();
         assert_eq!(entry.resolve_icon_path().as_deref(), Some(p64.as_path()));
+    }
+
+    #[test]
+    fn override_state_cycles_default_allow_deny() {
+        let s = OverrideState::Default;
+        let s = s.cycle_next();
+        assert_eq!(s, OverrideState::Allow);
+        let s = s.cycle_next();
+        assert_eq!(s, OverrideState::Deny);
+        let s = s.cycle_next();
+        assert_eq!(s, OverrideState::Default);
+    }
+
+    #[test]
+    fn lifecycle_op_labels_and_targets() {
+        let inst = LifecycleOp::Install {
+            app_id: "org.example.App".into(),
+            remote: "flathub".into(),
+            scope: InstallScope::User,
+        };
+        assert_eq!(inst.target_app_id(), Some("org.example.App"));
+        assert_eq!(inst.short_label(), "Install (user)");
+
+        let uninst = LifecycleOp::Uninstall {
+            app_id: "org.example.App".into(),
+            scope: InstallScope::System,
+            delete_data: true,
+        };
+        assert_eq!(uninst.target_app_id(), Some("org.example.App"));
+        assert_eq!(uninst.short_label(), "Uninstall (sys, +data)");
+
+        assert_eq!(LifecycleOp::UpdateAll.target_app_id(), None);
+        assert_eq!(LifecycleOp::UpdateAll.short_label(), "Update All");
+        assert_eq!(LifecycleOp::CleanUnused.short_label(), "Clean Unused");
     }
 }
