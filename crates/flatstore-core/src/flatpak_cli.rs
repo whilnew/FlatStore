@@ -1,7 +1,14 @@
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 
-use crate::model::{InstallScope, InstalledApp, PermissionReport, PermissionSection, RemoteInfo};
+use crate::model::{
+    InstallScope, InstalledApp, LifecycleOp, OverrideChange, PendingUpdate, PermissionReport,
+    PermissionSection, RemoteInfo, UnusedRef,
+};
+use crate::overrides::{save_override_changes, validate_app_id};
 use crate::CoreError;
 
 fn parse_scope(field: &str) -> InstallScope {
@@ -182,10 +189,275 @@ pub fn inspect_permissions(
     })
 }
 
+/// Saves override changes to the overrides directory and returns the refreshed [`PermissionReport`].
+pub fn save_and_inspect_permissions(
+    app_id: &str,
+    scope: InstallScope,
+    is_installed: bool,
+    changes: &[OverrideChange],
+    overrides_dir: Option<&Path>,
+) -> Result<PermissionReport, CoreError> {
+    let dir = overrides_dir
+        .map(Path::to_path_buf)
+        .or_else(default_overrides_dir)
+        .ok_or_else(|| {
+            CoreError::CommandFailed("cannot resolve ~/.local/share/flatpak/overrides".into())
+        })?;
+    save_override_changes(&dir, app_id, changes)?;
+    inspect_permissions(app_id, scope, is_installed, Some(&dir))
+}
+
+/// Parses `LC_ALL=C flatpak remote-ls --updates --columns=application,name,version,origin,installation`.
+pub fn parse_updates_tsv(output: &str) -> Vec<PendingUpdate> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_end_matches('\r');
+            if trimmed.trim().is_empty() {
+                return None;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            let id = cols.first()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = cols.get(1).copied().unwrap_or(id).trim();
+            let version = cols.get(2).copied().unwrap_or("").trim();
+            let origin = cols.get(3).copied().unwrap_or("").trim();
+            let installation = cols.get(4).copied().unwrap_or("system");
+            Some(PendingUpdate {
+                id: id.to_string(),
+                name: if name.is_empty() {
+                    id.to_string()
+                } else {
+                    name.to_string()
+                },
+                version: version.to_string(),
+                origin: origin.to_string(),
+                scope: parse_scope(installation),
+            })
+        })
+        .collect()
+}
+
+/// Queries available Flatpak updates across configured installations.
+pub fn list_updates() -> Result<Vec<PendingUpdate>, CoreError> {
+    let stdout = run_flatpak(&[
+        "remote-ls",
+        "--updates",
+        "--columns=application,name,version,origin,installation",
+    ])?;
+    Ok(parse_updates_tsv(&stdout))
+}
+
+/// Parses `LC_ALL=C flatpak uninstall --unused` non-destructive preview output.
+pub fn parse_unused_preview(output: &str, scope: InstallScope) -> Vec<UnusedRef> {
+    let mut items = Vec::new();
+    for raw in output.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains("Nothing unused to uninstall")
+            || trimmed.starts_with("These runtimes")
+            || trimmed.starts_with("Proceed with these changes")
+            || trimmed.starts_with("ID")
+        {
+            continue;
+        }
+        // Rows look like: "1.  org.freedesktop.Platform.GL.default  23.08  r"
+        let Some((num_part, rest)) = trimmed.split_once('.') else {
+            continue;
+        };
+        if num_part.is_empty() || !num_part.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        let Some(&id_col) = cols.first() else {
+            continue;
+        };
+        let branch_col = cols.get(1).copied().unwrap_or("");
+        let ref_id = if branch_col.is_empty() {
+            id_col.to_string()
+        } else {
+            format!("{id_col}/{branch_col}")
+        };
+        items.push(UnusedRef {
+            ref_id,
+            name: id_col.to_string(),
+            scope,
+        });
+    }
+    items
+}
+
+/// Non-destructively previews unused runtimes and extensions across system and user scopes.
+pub fn preview_unused() -> Result<Vec<UnusedRef>, CoreError> {
+    let mut all = Vec::new();
+    for scope in [InstallScope::System, InstallScope::User] {
+        let mut child = Command::new("flatpak")
+            .env("LC_ALL", "C")
+            .args(["uninstall", "--unused", scope.flatpak_flag()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"n\n");
+        }
+        let output = child.wait_with_output()?;
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        all.extend(parse_unused_preview(&combined, scope));
+    }
+    Ok(all)
+}
+
+/// Extracts the most recent `0..=100` percentage from a CLI output chunk/line.
+pub fn parse_progress_percent(line: &str) -> Option<u8> {
+    for word in line.split_whitespace().rev() {
+        if let Some(num) = word.strip_suffix('%') {
+            if let Ok(pct) = num.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u8>() {
+                if pct <= 100 {
+                    return Some(pct);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Builds sanitized CLI arguments for a [`LifecycleOp`].
+pub fn lifecycle_args(op: &LifecycleOp) -> Result<Vec<String>, CoreError> {
+    match op {
+        LifecycleOp::Install {
+            app_id,
+            remote,
+            scope,
+        } => {
+            validate_app_id(app_id)?;
+            if remote.trim().is_empty() {
+                return Err(CoreError::InvalidInput("empty remote name".into()));
+            }
+            Ok(vec![
+                "install".into(),
+                "-y".into(),
+                "--noninteractive".into(),
+                scope.flatpak_flag().into(),
+                remote.clone(),
+                app_id.clone(),
+            ])
+        }
+        LifecycleOp::Uninstall {
+            app_id,
+            scope,
+            delete_data,
+        } => {
+            validate_app_id(app_id)?;
+            let mut args = vec!["uninstall".into(), "-y".into(), "--noninteractive".into()];
+            if *delete_data {
+                args.push("--delete-data".into());
+            }
+            args.push(scope.flatpak_flag().into());
+            args.push(app_id.clone());
+            Ok(args)
+        }
+        LifecycleOp::UpdateAll => Ok(vec!["update".into(), "-y".into(), "--noninteractive".into()]),
+        LifecycleOp::CleanUnused => Ok(vec![
+            "uninstall".into(),
+            "-y".into(),
+            "--noninteractive".into(),
+            "--unused".into(),
+        ]),
+    }
+}
+
+fn spawn_stream_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    tx: mpsc::Sender<String>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        let mut line = Vec::<u8>::new();
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\r' || b == b'\n' {
+                    if !line.is_empty() {
+                        let text = String::from_utf8_lossy(&line).trim().to_string();
+                        if !text.is_empty() {
+                            let _ = tx.send(text);
+                        }
+                        line.clear();
+                    }
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+        if !line.is_empty() {
+            let text = String::from_utf8_lossy(&line).trim().to_string();
+            if !text.is_empty() {
+                let _ = tx.send(text);
+            }
+        }
+    })
+}
+
+/// Executes a Flatpak lifecycle command while streaming `\r`/`\n` progress updates.
+pub fn run_lifecycle_op<F>(op: &LifecycleOp, mut on_progress: F) -> Result<(), CoreError>
+where
+    F: FnMut(&str, Option<u8>),
+{
+    let args = lifecycle_args(op)?;
+    let mut child = Command::new("flatpak")
+        .env("LC_ALL", "C")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let (tx, rx) = mpsc::channel::<String>();
+    let t_out = child.stdout.take().map(|r| spawn_stream_reader(r, tx.clone()));
+    let t_err = child.stderr.take().map(|r| spawn_stream_reader(r, tx.clone()));
+    drop(tx);
+
+    let mut recent_lines: Vec<String> = Vec::new();
+    while let Ok(line) = rx.recv() {
+        let pct = parse_progress_percent(&line);
+        on_progress(&line, pct);
+        if recent_lines.len() >= 8 {
+            recent_lines.remove(0);
+        }
+        recent_lines.push(line);
+    }
+
+    if let Some(h) = t_out {
+        let _ = h.join();
+    }
+    if let Some(h) = t_err {
+        let _ = h.join();
+    }
+
+    let status = child.wait()?;
+    if !status.success() {
+        let detail = recent_lines
+            .last()
+            .cloned()
+            .unwrap_or_else(|| format!("flatpak {} exited with {status}", args.join(" ")));
+        return Err(CoreError::CommandFailed(detail));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::InstallScope;
+    use crate::model::{InstallScope, LifecycleOp};
 
     #[test]
     fn parses_remotes_and_installed_tsv() {
@@ -252,5 +524,111 @@ DICPATH=/usr/share/hunspell
             report_present.override_raw.as_deref(),
             Some("[Context]\nshared=network;\n")
         );
+    }
+
+    #[test]
+    fn parses_updates_tsv_across_scopes() {
+        let out = "org.mozilla.firefox\tFirefox\t133.0\tflathub\tsystem\ncom.example.Beta\tBeta Tool\t0.2\tflathub-beta\tuser\n";
+        let updates = parse_updates_tsv(out);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].id, "org.mozilla.firefox");
+        assert_eq!(updates[0].version, "133.0");
+        assert_eq!(updates[0].scope, InstallScope::System);
+        assert_eq!(updates[1].id, "com.example.Beta");
+        assert_eq!(updates[1].scope, InstallScope::User);
+    }
+
+    #[test]
+    fn parses_unused_preview_ignoring_pinned_and_empty_notices() {
+        assert!(parse_unused_preview("Nothing unused to uninstall.\n", InstallScope::System).is_empty());
+
+        let sample = "\
+These runtimes in installation 'system' are pinned and won't be removed; see flatpak-pin(1):
+  runtime/org.kde.Platform/x86_64/6.8
+        ID                                             Branch                Op
+ 1.     org.freedesktop.Platform.GL.default            23.08                 r
+ 2.     org.gnome.Platform.Locale                      45                    r
+
+Proceed with these changes to the system installation? [y/N]:
+";
+        let unused = parse_unused_preview(sample, InstallScope::System);
+        assert_eq!(unused.len(), 2);
+        assert_eq!(unused[0].ref_id, "org.freedesktop.Platform.GL.default/23.08");
+        assert_eq!(unused[0].name, "org.freedesktop.Platform.GL.default");
+        assert_eq!(unused[0].scope, InstallScope::System);
+        assert_eq!(unused[1].ref_id, "org.gnome.Platform.Locale/45");
+    }
+
+    #[test]
+    fn parses_progress_percent_from_cr_and_nl_lines() {
+        assert_eq!(parse_progress_percent("Downloading: 42%  3.1 MB/s"), Some(42));
+        assert_eq!(parse_progress_percent("100% done"), Some(100));
+        assert_eq!(parse_progress_percent("Installing app..."), None);
+        assert_eq!(parse_progress_percent("140%"), None);
+    }
+
+    #[test]
+    fn lifecycle_args_map_scopes_and_delete_data() {
+        assert_eq!(
+            lifecycle_args(&LifecycleOp::Install {
+                app_id: "org.example.App".into(),
+                remote: "flathub".into(),
+                scope: InstallScope::User,
+            })
+            .unwrap(),
+            vec![
+                "install",
+                "-y",
+                "--noninteractive",
+                "--user",
+                "flathub",
+                "org.example.App"
+            ]
+        );
+        assert_eq!(
+            lifecycle_args(&LifecycleOp::Uninstall {
+                app_id: "org.example.App".into(),
+                scope: InstallScope::System,
+                delete_data: true,
+            })
+            .unwrap(),
+            vec![
+                "uninstall",
+                "-y",
+                "--noninteractive",
+                "--delete-data",
+                "--system",
+                "org.example.App"
+            ]
+        );
+        assert_eq!(
+            lifecycle_args(&LifecycleOp::UpdateAll).unwrap(),
+            vec!["update", "-y", "--noninteractive"]
+        );
+        assert_eq!(
+            lifecycle_args(&LifecycleOp::CleanUnused).unwrap(),
+            vec!["uninstall", "-y", "--noninteractive", "--unused"]
+        );
+    }
+
+    #[test]
+    fn save_and_inspect_permissions_updates_override_in_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let report = save_and_inspect_permissions(
+            "org.example.App",
+            InstallScope::User,
+            false,
+            &[crate::model::OverrideChange {
+                key: "network",
+                state: crate::model::OverrideState::Deny,
+            }],
+            Some(tmp.path()),
+        )
+        .unwrap();
+        assert!(report
+            .override_raw
+            .as_deref()
+            .unwrap()
+            .contains("shared=!network;"));
     }
 }
