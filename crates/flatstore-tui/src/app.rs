@@ -185,6 +185,10 @@ impl TuiApp {
         self.view_mode
     }
 
+    pub fn kitty_supported(&self) -> bool {
+        self.kitty_supported
+    }
+
     pub fn available_view_modes(&self) -> Vec<ViewMode> {
         if self.kitty_supported {
             vec![ViewMode::IconGrid, ViewMode::CardGrid, ViewMode::List]

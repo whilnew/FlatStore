@@ -37,8 +37,15 @@ pub fn render_with_placeholders(
             permissions,
         } => {
             if let Some(entry) = app.find_by_key(&key).cloned() {
-                render_detail(frame, area, &entry, scroll, &permissions);
-                RenderFrameInfo::default()
+                render_detail(
+                    frame,
+                    area,
+                    &entry,
+                    scroll,
+                    &permissions,
+                    app.kitty_supported(),
+                    placeholder_ids,
+                )
             } else {
                 render_browse(frame, area, app, placeholder_ids)
             }
@@ -312,16 +319,7 @@ fn render_icon_tile_body(
         .and_then(|p| placeholder_ids.and_then(|map| map.get(p).copied()));
 
     if let Some(id) = placeholder_id {
-        let buf = frame.buffer_mut();
-        for r in 0..icon_rows as usize {
-            for c in 0..icon_cols as usize {
-                if let Some(sym) = placeholder_symbol(r, c) {
-                    let x = icon_rect.x + c as u16;
-                    let y = icon_rect.y + r as u16;
-                    buf[(x, y)].set_symbol(&sym).set_fg(Color::Indexed(id));
-                }
-            }
-        }
+        render_placeholder_cells(frame.buffer_mut(), icon_rect, id);
     } else if icon_path.is_none() {
         let placeholder = Paragraph::new("[no icon]")
             .alignment(Alignment::Center)
@@ -509,13 +507,28 @@ fn format_list_item(entry: &AppEntry, row_width: usize) -> ListItem<'static> {
     ]))
 }
 
+fn render_placeholder_cells(buf: &mut ratatui::buffer::Buffer, area: Rect, id: u8) {
+    for r in 0..area.height as usize {
+        for c in 0..area.width as usize {
+            if let Some(sym) = placeholder_symbol(r, c) {
+                let x = area.x + c as u16;
+                let y = area.y + r as u16;
+                buf[(x, y)].set_symbol(&sym).set_fg(Color::Indexed(id));
+            }
+        }
+    }
+}
+
 fn render_detail(
     frame: &mut Frame<'_>,
     area: Rect,
     entry: &AppEntry,
     scroll: u16,
     permissions: &PermissionState,
-) {
+    kitty_supported: bool,
+    placeholder_ids: Option<&HashMap<PathBuf, u8>>,
+) -> RenderFrameInfo {
+    let mut frame_info = RenderFrameInfo::default();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -536,7 +549,48 @@ fn render_detail(
         Span::styled(" [Not installed] ", Style::default().fg(Color::DarkGray))
     };
 
-    let header = Paragraph::new(vec![
+    let header_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Application Details ");
+    let header_inner = header_block.inner(chunks[0]);
+    frame.render_widget(header_block, chunks[0]);
+
+    let icon_path = if kitty_supported {
+        entry.resolve_icon_path()
+    } else {
+        None
+    };
+
+    let text_area = if let Some(path) = icon_path {
+        if header_inner.width >= 20 && header_inner.height >= 3 {
+            let header_cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(10), Constraint::Length(8)])
+                .split(header_inner);
+            let icon_rect = Rect::new(
+                header_cols[1].x + 1,
+                header_cols[1].y,
+                6.min(header_cols[1].width),
+                3.min(header_cols[1].height),
+            );
+            frame_info.should_render_icons = true;
+            frame_info.icon_placements.push(IconPlacement {
+                path: Some(path.clone()),
+                area: icon_rect,
+            });
+            if let Some(id) = placeholder_ids.and_then(|m| m.get(&path).copied()) {
+                render_placeholder_cells(frame.buffer_mut(), icon_rect, id);
+            }
+            header_cols[0]
+        } else {
+            header_inner
+        }
+    } else {
+        header_inner
+    };
+
+    let header_text = Paragraph::new(vec![
         Line::from(vec![
             Span::styled(
                 entry.name.as_str(),
@@ -557,14 +611,8 @@ fn render_detail(
             entry.summary.as_str(),
             Style::default().fg(Color::Gray),
         )),
-    ])
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title(" Application Details "),
-    );
-    frame.render_widget(header, chunks[0]);
+    ]);
+    frame.render_widget(header_text, text_area);
 
     let mut body_lines: Vec<Line<'_>> = Vec::new();
     push_meta_line(&mut body_lines, "Developer", entry.developer.as_deref());
@@ -681,6 +729,8 @@ fn render_detail(
         Style::default().fg(Color::DarkGray),
     ));
     frame.render_widget(footer, chunks[2]);
+
+    frame_info
 }
 
 fn push_meta_line<'a>(lines: &mut Vec<Line<'a>>, label: &'static str, value: Option<&str>) {
@@ -1027,5 +1077,74 @@ mod tests {
         let txt = buffer_text(&terminal);
         assert!(txt.contains('\u{10EEEE}'), "buffer:\n{txt}");
         assert!(!txt.contains("[no icon]"));
+    }
+
+    #[test]
+    fn ui_detail_places_icon_on_right_only_when_kitty_supported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let icons_dir = tmp.path().join("icons");
+        std::fs::create_dir_all(icons_dir.join("64x64")).unwrap();
+        let discord_png = icons_dir.join("64x64/com.discordapp.Discord.png");
+        std::fs::write(&discord_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let make_app = |kitty: bool| {
+            let mut app = TuiApp::new_with_kitty(kitty);
+            app.apply_worker_event(WorkerEvent::CatalogLoaded {
+                apps: vec![AppEntry {
+                    id: "com.discordapp.Discord".into(),
+                    name: "Discord".into(),
+                    summary: "Talk, play, hang out".into(),
+                    description: "Voice & chat".into(),
+                    developer: Some("Discord Inc.".into()),
+                    license: None,
+                    homepage: None,
+                    latest_version: Some("1.0.171".into()),
+                    runtime: None,
+                    categories: vec![],
+                    icon_name: Some("com.discordapp.Discord.png".into()),
+                    icons_dir: Some(icons_dir.clone()),
+                    remote: "flathub".into(),
+                    scope: InstallScope::System,
+                    verified: true,
+                    monthly_downloads: Some(162_643),
+                    installed: None,
+                }],
+                remotes: vec![],
+                warnings: vec![],
+            });
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            app
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        // Non-Kitty: must NOT emit icon placements
+        let mut non_kitty = make_app(false);
+        let mut info_plain = RenderFrameInfo::default();
+        terminal
+            .draw(|f| info_plain = render_with_placeholders(f, &mut non_kitty, None))
+            .unwrap();
+        assert!(!info_plain.should_render_icons);
+        assert!(info_plain.icon_placements.is_empty());
+
+        // Kitty: places 6x3 icon on the right side of header pane
+        let mut kitty = make_app(true);
+        let mut id_map = HashMap::new();
+        id_map.insert(discord_png.clone(), 5u8);
+        let mut info_kitty = RenderFrameInfo::default();
+        terminal
+            .draw(|f| info_kitty = render_with_placeholders(f, &mut kitty, Some(&id_map)))
+            .unwrap();
+        assert!(info_kitty.should_render_icons);
+        assert_eq!(info_kitty.icon_placements.len(), 1);
+        let placement = &info_kitty.icon_placements[0];
+        assert_eq!(placement.path.as_deref(), Some(discord_png.as_path()));
+        assert_eq!(placement.area.width, 6);
+        assert_eq!(placement.area.height, 3);
+        assert!(placement.area.x >= 85, "expected right side: {:?}", placement.area);
+        assert!(placement.area.y < 5, "expected top header pane: {:?}", placement.area);
+
+        let txt = buffer_text(&terminal);
+        assert!(txt.contains('\u{10EEEE}'), "detail buffer:\n{txt}");
     }
 }
