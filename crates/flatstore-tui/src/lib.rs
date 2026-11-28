@@ -60,6 +60,9 @@ pub fn run() -> anyhow::Result<()> {
                     if let Some(cmd) = app.handle_key(key) {
                         worker.send(cmd)?;
                     }
+                    for extra in app.drain_worker_commands() {
+                        worker.send(extra)?;
+                    }
                     dirty = true;
                 }
                 Event::Resize(_, _) => {

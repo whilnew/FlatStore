@@ -518,7 +518,7 @@ fn render_updates(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
     let footer = Paragraph::new(vec![
         Line::from(Span::styled(status_text, Style::default().fg(Color::Cyan))),
         Line::from(Span::styled(
-            "m: Menu  i: Queue  r: Refresh  Enter: Update All  Esc/q: Home",
+            "m: Menu  i: Queue  r: Refresh  u: Queue Selected  Enter: Queue All  Esc/q: Home",
             Style::default().fg(Color::DarkGray),
         )),
     ]);
@@ -953,16 +953,16 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, modal: &ConfirmModal)
             " Confirm Update All ",
             vec![
                 Line::from(Span::styled(
-                    format!("Update all pending Flatpaks ({count} app(s) reported)?"),
+                    format!("Add all {count} pending Flatpak update(s) to Queue?"),
                     Style::default().add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
-                    "Runs: flatpak update -y --noninteractive",
+                    "Each app/runtime runs sequentially inside the Task Queue",
                     Style::default().fg(Color::DarkGray),
                 )),
                 Line::default(),
                 Line::from(Span::styled(
-                    "Enter: Enqueue Update All   Esc/q: Cancel",
+                    "Enter: Queue All Updates   Esc/q: Cancel",
                     Style::default().fg(Color::Green),
                 )),
             ],
@@ -2314,6 +2314,7 @@ mod tests {
         app.apply_worker_event(WorkerEvent::UpdatesLoaded(Ok(vec![
             flatstore_core::model::PendingUpdate {
                 id: "com.discordapp.Discord".into(),
+                ref_id: "app/com.discordapp.Discord/x86_64/stable".into(),
                 name: "Discord".into(),
                 version: "0.0.80".into(),
                 origin: "flathub".into(),

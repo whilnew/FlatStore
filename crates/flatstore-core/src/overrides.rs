@@ -179,6 +179,25 @@ pub fn validate_app_id(app_id: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Validates a Flatpak ref (`app/id/arch/branch` or `id`) before passing to CLI.
+pub fn validate_ref_id(ref_id: &str) -> Result<(), CoreError> {
+    if ref_id.is_empty()
+        || ref_id.starts_with('-')
+        || ref_id == "."
+        || ref_id == ".."
+        || ref_id.contains("..")
+        || ref_id.contains(['\\', '\0'])
+        || !ref_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "invalid Flatpak ref id: {ref_id:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Builds 3-state permission switches combining base app permissions and local overrides.
 pub fn build_override_switches(
     base_sections: &[PermissionSection],

@@ -684,6 +684,7 @@ impl TuiApp {
                 summary,
             } => {
                 let mut finished_app_id: Option<String> = None;
+                let mut finished_update_ref: Option<(String, InstallScope)> = None;
                 if let Some(item) = self.tasks.iter_mut().find(|t| t.task_id == task_id) {
                     item.status = if ok {
                         TaskStatus::Succeeded
@@ -696,12 +697,29 @@ impl TuiApp {
                         if let Some(app_id) = item.op.target_app_id() {
                             finished_app_id = Some(app_id.to_string());
                         }
+                        if let LifecycleOp::UpdateRef { ref_id, scope, .. } = &item.op {
+                            finished_update_ref = Some((ref_id.clone(), *scope));
+                        }
                     }
                 }
                 if let Some(app_id) = finished_app_id {
                     self.detail_needs_perm_refresh = Some(app_id);
                 }
-                if ok {
+                if let Some((done_ref, done_scope)) = finished_update_ref {
+                    self.updates
+                        .retain(|u| !(u.ref_id == done_ref && u.scope == done_scope));
+                    let len = self.updates.len();
+                    if len == 0 {
+                        self.updates_state.select(None);
+                    } else if let Some(sel) = self.updates_state.selected() {
+                        self.updates_state.select(Some(sel.min(len - 1)));
+                    }
+                }
+                let queue_idle = !self
+                    .tasks
+                    .iter()
+                    .any(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Running));
+                if ok && queue_idle {
                     match self.view {
                         View::Updates => {
                             self.updates_loading = true;
@@ -1020,6 +1038,15 @@ impl TuiApp {
                 }
                 None
             }
+            KeyCode::Char('u') => {
+                if self.updates_loading {
+                    self.status_message = "Wait for update check to finish...".into();
+                    return None;
+                }
+                let idx = self.updates_state.selected()?;
+                let upd = self.updates.get(idx)?.clone();
+                self.enqueue_pending_update(&upd)
+            }
             _ => None,
         }
     }
@@ -1141,6 +1168,35 @@ impl TuiApp {
         }
     }
 
+    fn enqueue_pending_update(&mut self, upd: &PendingUpdate) -> Option<WorkerCommand> {
+        let already_queued = self.tasks.iter().any(|t| {
+            matches!(t.status, TaskStatus::Queued | TaskStatus::Running)
+                && matches!(
+                    &t.op,
+                    LifecycleOp::UpdateRef { ref_id, scope, .. }
+                        if ref_id == &upd.ref_id && *scope == upd.scope
+                )
+        });
+        if already_queued {
+            self.queue_modal_open = true;
+            return None;
+        }
+        let icon_path = self
+            .apps
+            .iter()
+            .find(|a| a.id == upd.id)
+            .and_then(AppEntry::resolve_icon_path);
+        Some(self.enqueue_op(
+            LifecycleOp::UpdateRef {
+                app_id: upd.id.clone(),
+                ref_id: upd.ref_id.clone(),
+                scope: upd.scope,
+            },
+            upd.name.clone(),
+            icon_path,
+        ))
+    }
+
     fn handle_confirm_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
         let mut modal = self.confirm_modal.take()?;
         match key.code {
@@ -1208,11 +1264,19 @@ impl TuiApp {
                     app_name,
                     icon_path,
                 )),
-                ConfirmModal::UpdateAll { .. } => Some(self.enqueue_op(
-                    LifecycleOp::UpdateAll,
-                    "All Flatpak Apps".into(),
-                    None,
-                )),
+                ConfirmModal::UpdateAll { .. } => {
+                    let updates = self.updates.clone();
+                    let mut cmds = Vec::with_capacity(updates.len());
+                    for upd in &updates {
+                        if let Some(cmd) = self.enqueue_pending_update(upd) {
+                            cmds.push(cmd);
+                        }
+                    }
+                    let mut it = cmds.into_iter();
+                    let first = it.next();
+                    self.pending_commands.extend(it);
+                    first
+                }
                 ConfirmModal::CleanUnused { .. } => Some(self.enqueue_op(
                     LifecycleOp::CleanUnused,
                     "Unused Flatpak Runtimes".into(),
@@ -2046,29 +2110,49 @@ mod tests {
         assert!(!app.sidebar_open());
         assert!(matches!(app.view(), View::Updates));
 
-        // Receive updates and confirm Update All
+        // Receive updates and confirm Update All -> queues individual UpdateRef cards
         app.apply_worker_event(WorkerEvent::UpdatesLoaded(Ok(vec![
             flatstore_core::model::PendingUpdate {
                 id: "app.zen_browser.zen".into(),
+                ref_id: "app/app.zen_browser.zen/x86_64/stable".into(),
                 name: "Zen".into(),
                 version: "1.25".into(),
                 origin: "flathub".into(),
                 scope: InstallScope::User,
             },
+            flatstore_core::model::PendingUpdate {
+                id: "org.gimp.GIMP".into(),
+                ref_id: "app/org.gimp.GIMP/x86_64/stable".into(),
+                name: "GIMP".into(),
+                version: "3.0.1".into(),
+                origin: "flathub".into(),
+                scope: InstallScope::System,
+            },
         ])));
         app.handle_key(key(KeyCode::Enter));
         assert!(matches!(
             app.confirm_modal(),
-            Some(ConfirmModal::UpdateAll { count: 1 })
+            Some(ConfirmModal::UpdateAll { count: 2 })
         ));
         let op_cmd = app.handle_key(key(KeyCode::Enter));
         assert!(matches!(
             op_cmd,
             Some(WorkerCommand::EnqueueOp {
-                op: LifecycleOp::UpdateAll,
+                op: LifecycleOp::UpdateRef { .. },
                 ..
             })
         ));
+        let extra = app.drain_worker_commands();
+        assert_eq!(extra.len(), 1);
+        assert!(matches!(
+            extra[0],
+            WorkerCommand::EnqueueOp {
+                op: LifecycleOp::UpdateRef { .. },
+                ..
+            }
+        ));
+        assert!(app.queue_modal_open());
+        assert_eq!(app.queued_tasks().len(), 2);
         app.handle_key(key(KeyCode::Esc)); // close queue modal
 
         // Switch via Sidebar -> Clean Unused

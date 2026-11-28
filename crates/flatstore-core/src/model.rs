@@ -159,6 +159,7 @@ pub enum FilterMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingUpdate {
     pub id: String,
+    pub ref_id: String,
     pub name: String,
     pub version: String,
     pub origin: String,
@@ -186,6 +187,11 @@ pub enum LifecycleOp {
         scope: InstallScope,
         delete_data: bool,
     },
+    UpdateRef {
+        app_id: String,
+        ref_id: String,
+        scope: InstallScope,
+    },
     UpdateAll,
     CleanUnused,
 }
@@ -194,7 +200,9 @@ impl LifecycleOp {
     /// Returns the application ID if this operation targets a single application.
     pub fn target_app_id(&self) -> Option<&str> {
         match self {
-            Self::Install { app_id, .. } | Self::Uninstall { app_id, .. } => Some(app_id),
+            Self::Install { app_id, .. }
+            | Self::Uninstall { app_id, .. }
+            | Self::UpdateRef { app_id, .. } => Some(app_id),
             Self::UpdateAll | Self::CleanUnused => None,
         }
     }
@@ -213,6 +221,7 @@ impl LifecycleOp {
                 delete_data: true,
                 ..
             } => format!("Uninstall ({}, +data)", scope.short_label()),
+            Self::UpdateRef { scope, .. } => format!("Update ({})", scope.short_label()),
             Self::UpdateAll => "Update All".into(),
             Self::CleanUnused => "Clean Unused".into(),
         }
@@ -376,6 +385,14 @@ mod tests {
         };
         assert_eq!(uninst.target_app_id(), Some("org.example.App"));
         assert_eq!(uninst.short_label(), "Uninstall (sys, +data)");
+
+        let upd = LifecycleOp::UpdateRef {
+            app_id: "com.discordapp.Discord".into(),
+            ref_id: "app/com.discordapp.Discord/x86_64/stable".into(),
+            scope: InstallScope::System,
+        };
+        assert_eq!(upd.target_app_id(), Some("com.discordapp.Discord"));
+        assert_eq!(upd.short_label(), "Update (sys)");
 
         assert_eq!(LifecycleOp::UpdateAll.target_app_id(), None);
         assert_eq!(LifecycleOp::UpdateAll.short_label(), "Update All");

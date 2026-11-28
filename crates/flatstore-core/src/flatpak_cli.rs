@@ -8,7 +8,7 @@ use crate::model::{
     InstallScope, InstalledApp, LifecycleOp, OverrideChange, PendingUpdate, PermissionReport,
     PermissionSection, RemoteInfo, UnusedRef,
 };
-use crate::overrides::{save_override_changes, validate_app_id};
+use crate::overrides::{save_override_changes, validate_app_id, validate_ref_id};
 use crate::CoreError;
 
 fn parse_scope(field: &str) -> InstallScope {
@@ -210,7 +210,7 @@ pub fn save_and_inspect_permissions(
     inspect_permissions(app_id, scope, is_installed, Some(&dir))
 }
 
-/// Parses `LC_ALL=C flatpak remote-ls --updates <scope_flag> --columns=application,name,version,origin`.
+/// Parses `LC_ALL=C flatpak remote-ls --updates <scope_flag> --columns=application,name,version,origin,ref`.
 pub fn parse_updates_tsv(output: &str, scope: InstallScope) -> Vec<PendingUpdate> {
     output
         .lines()
@@ -227,8 +227,14 @@ pub fn parse_updates_tsv(output: &str, scope: InstallScope) -> Vec<PendingUpdate
             let name = cols.get(1).copied().unwrap_or(id).trim();
             let version = cols.get(2).copied().unwrap_or("").trim();
             let origin = cols.get(3).copied().unwrap_or("").trim();
+            let ref_col = cols.get(4).copied().unwrap_or("").trim();
             Some(PendingUpdate {
                 id: id.to_string(),
+                ref_id: if ref_col.is_empty() {
+                    id.to_string()
+                } else {
+                    ref_col.to_string()
+                },
                 name: if name.is_empty() {
                     id.to_string()
                 } else {
@@ -250,7 +256,7 @@ pub fn list_updates() -> Result<Vec<PendingUpdate>, CoreError> {
             "remote-ls",
             "--updates",
             scope.flatpak_flag(),
-            "--columns=application,name,version,origin",
+            "--columns=application,name,version,origin,ref",
         ])?;
         updates.extend(parse_updates_tsv(&stdout, scope));
     }
@@ -384,6 +390,16 @@ pub fn lifecycle_args(op: &LifecycleOp) -> Result<Vec<String>, CoreError> {
             args.push(scope.flatpak_flag().into());
             args.push(app_id.clone());
             Ok(args)
+        }
+        LifecycleOp::UpdateRef { ref_id, scope, .. } => {
+            validate_ref_id(ref_id)?;
+            Ok(vec![
+                "update".into(),
+                "-y".into(),
+                "--noninteractive".into(),
+                scope.flatpak_flag().into(),
+                ref_id.clone(),
+            ])
         }
         LifecycleOp::UpdateAll => Ok(vec!["update".into(), "-y".into(), "--noninteractive".into()]),
         LifecycleOp::CleanUnused => Ok(vec![
@@ -554,17 +570,19 @@ DICPATH=/usr/share/hunspell
 
     #[test]
     fn parses_updates_tsv_across_scopes() {
-        let sys_out = "org.mozilla.firefox\tFirefox\t133.0\tflathub\norg.gnome.Platform\tGNOME Application Platform version 51\t\tflathub\n";
+        let sys_out = "org.mozilla.firefox\tFirefox\t133.0\tflathub\tapp/org.mozilla.firefox/x86_64/stable\norg.gnome.Platform\tGNOME Application Platform version 51\t\tflathub\truntime/org.gnome.Platform/x86_64/51\n";
         let user_out = "com.example.Beta\tBeta Tool\t0.2\tflathub-beta\n";
         let mut updates = parse_updates_tsv(sys_out, InstallScope::System);
         updates.extend(parse_updates_tsv(user_out, InstallScope::User));
         assert_eq!(updates.len(), 3);
         assert_eq!(updates[0].id, "org.mozilla.firefox");
+        assert_eq!(updates[0].ref_id, "app/org.mozilla.firefox/x86_64/stable");
         assert_eq!(updates[0].version, "133.0");
         assert_eq!(updates[0].scope, InstallScope::System);
         assert_eq!(updates[1].id, "org.gnome.Platform");
-        assert_eq!(updates[1].version, "");
+        assert_eq!(updates[1].ref_id, "runtime/org.gnome.Platform/x86_64/51");
         assert_eq!(updates[2].id, "com.example.Beta");
+        assert_eq!(updates[2].ref_id, "com.example.Beta");
         assert_eq!(updates[2].scope, InstallScope::User);
     }
 
@@ -629,6 +647,21 @@ Proceed with these changes to the system installation? [y/N]:
                 "--delete-data",
                 "--system",
                 "org.example.App"
+            ]
+        );
+        assert_eq!(
+            lifecycle_args(&LifecycleOp::UpdateRef {
+                app_id: "org.example.App".into(),
+                ref_id: "app/org.example.App/x86_64/stable".into(),
+                scope: InstallScope::System,
+            })
+            .unwrap(),
+            vec![
+                "update",
+                "-y",
+                "--noninteractive",
+                "--system",
+                "app/org.example.App/x86_64/stable"
             ]
         );
         assert_eq!(

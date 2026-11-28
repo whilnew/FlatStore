@@ -721,6 +721,7 @@ mod tests {
             fn list_updates(&self) -> Result<Vec<PendingUpdate>, String> {
                 Ok(vec![PendingUpdate {
                     id: "org.example.App".into(),
+                    ref_id: "app/org.example.App/x86_64/stable".into(),
                     name: "App".into(),
                     version: "2.0".into(),
                     origin: "flathub".into(),
