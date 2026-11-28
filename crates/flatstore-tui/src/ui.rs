@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use flatstore_core::model::{AppEntry, FilterMode};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -6,7 +9,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::{PermissionState, TuiApp, View, ViewMode};
-use crate::kitty::IconPlacement;
+use crate::kitty::{placeholder_symbol, IconPlacement};
 
 /// Metadata produced during frame rendering for post-draw Kitty icon placement.
 #[derive(Clone, Debug, Default)]
@@ -15,10 +18,19 @@ pub struct RenderFrameInfo {
     pub icon_placements: Vec<IconPlacement>,
 }
 
+#[cfg(test)]
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) -> RenderFrameInfo {
+    render_with_placeholders(frame, app, None)
+}
+
+pub fn render_with_placeholders(
+    frame: &mut Frame<'_>,
+    app: &mut TuiApp,
+    placeholder_ids: Option<&HashMap<PathBuf, u8>>,
+) -> RenderFrameInfo {
     let area = frame.area();
     match app.view().clone() {
-        View::Browse => render_browse(frame, area, app),
+        View::Browse => render_browse(frame, area, app, placeholder_ids),
         View::Detail {
             key,
             scroll,
@@ -28,15 +40,21 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) -> RenderFrameInfo {
                 render_detail(frame, area, &entry, scroll, &permissions);
                 RenderFrameInfo::default()
             } else {
-                render_browse(frame, area, app)
+                render_browse(frame, area, app, placeholder_ids)
             }
         }
     }
 }
 
-fn render_browse(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) -> RenderFrameInfo {
+fn render_browse(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut TuiApp,
+    placeholder_ids: Option<&HashMap<PathBuf, u8>>,
+) -> RenderFrameInfo {
     let mut frame_info = RenderFrameInfo::default();
-    let footer_height = if app.warnings().is_empty() { 2 } else { 3 };
+    let has_warnings = app.env_warning().is_some() || !app.warnings().is_empty();
+    let footer_height = if has_warnings { 3 } else { 2 };
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -144,14 +162,14 @@ fn render_browse(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) -> RenderF
             }
             ViewMode::CardGrid => {
                 frame.render_widget(list_block, outer[1]);
-                render_grid(frame, inner, app, false, &mut frame_info);
+                render_grid(frame, inner, app, false, placeholder_ids, &mut frame_info);
             }
             ViewMode::IconGrid => {
                 frame.render_widget(list_block, outer[1]);
                 if !app.view_menu_open() {
                     frame_info.should_render_icons = true;
                 }
-                render_grid(frame, inner, app, true, &mut frame_info);
+                render_grid(frame, inner, app, true, placeholder_ids, &mut frame_info);
             }
         }
     }
@@ -160,7 +178,12 @@ fn render_browse(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) -> RenderF
         app.status_message(),
         Style::default().fg(Color::Cyan),
     ))];
-    if let Some(first_warn) = app.warnings().first() {
+    if let Some(env_warn) = app.env_warning() {
+        footer_lines.push(Line::from(Span::styled(
+            format!("Warning: {env_warn}"),
+            Style::default().fg(Color::Yellow),
+        )));
+    } else if let Some(first_warn) = app.warnings().first() {
         let extra = app.warnings().len().saturating_sub(1);
         let suffix = if extra > 0 {
             format!(" (+{extra} more)")
@@ -198,6 +221,7 @@ fn render_grid(
     inner: Rect,
     app: &mut TuiApp,
     is_icon_grid: bool,
+    placeholder_ids: Option<&HashMap<PathBuf, u8>>,
     frame_info: &mut RenderFrameInfo,
 ) {
     let target_w: u16 = if is_icon_grid { 22 } else { 24 };
@@ -250,7 +274,14 @@ fn render_grid(
         frame.render_widget(block, tile_rect);
 
         if is_icon_grid {
-            render_icon_tile_body(frame, tile_inner, &entry, is_selected, frame_info);
+            render_icon_tile_body(
+                frame,
+                tile_inner,
+                &entry,
+                is_selected,
+                placeholder_ids,
+                frame_info,
+            );
         } else {
             render_card_tile_body(frame, tile_inner, &entry, is_selected);
         }
@@ -262,6 +293,7 @@ fn render_icon_tile_body(
     area: Rect,
     entry: &AppEntry,
     is_selected: bool,
+    placeholder_ids: Option<&HashMap<PathBuf, u8>>,
     frame_info: &mut RenderFrameInfo,
 ) {
     let icon_rows = 3u16.min(area.height.saturating_sub(2)).max(1);
@@ -274,7 +306,23 @@ fn render_icon_tile_body(
     } else {
         None
     };
-    if icon_path.is_none() {
+
+    let placeholder_id = icon_path
+        .as_ref()
+        .and_then(|p| placeholder_ids.and_then(|map| map.get(p).copied()));
+
+    if let Some(id) = placeholder_id {
+        let buf = frame.buffer_mut();
+        for r in 0..icon_rows as usize {
+            for c in 0..icon_cols as usize {
+                if let Some(sym) = placeholder_symbol(r, c) {
+                    let x = icon_rect.x + c as u16;
+                    let y = icon_rect.y + r as u16;
+                    buf[(x, y)].set_symbol(&sym).set_fg(Color::Indexed(id));
+                }
+            }
+        }
+    } else if icon_path.is_none() {
         let placeholder = Paragraph::new("[no icon]")
             .alignment(Alignment::Center)
             .style(Style::default().fg(Color::DarkGray));
@@ -933,5 +981,51 @@ mod tests {
         let txt_kitty = buffer_text(&terminal);
         assert!(txt_kitty.contains("Icon Grid (Kitty)"));
         assert!(!info.should_render_icons);
+    }
+
+    #[test]
+    fn ui_renders_unicode_placeholders_when_id_map_provided() {
+        let tmp = tempfile::tempdir().unwrap();
+        let icons_dir = tmp.path().join("icons");
+        std::fs::create_dir_all(icons_dir.join("64x64")).unwrap();
+        let sober_png = icons_dir.join("64x64/org.vinegarhq.Sober.png");
+        std::fs::write(&sober_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        let mut app = TuiApp::new_with_kitty(true);
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: vec![AppEntry {
+                id: "org.vinegarhq.Sober".into(),
+                name: "Sober".into(),
+                summary: "Play Roblox".into(),
+                description: String::new(),
+                developer: None,
+                license: None,
+                homepage: None,
+                latest_version: Some("1.8".into()),
+                runtime: None,
+                categories: vec![],
+                icon_name: Some("org.vinegarhq.Sober.png".into()),
+                icons_dir: Some(icons_dir),
+                remote: "flathub".into(),
+                scope: InstallScope::System,
+                verified: true,
+                monthly_downloads: Some(232_238),
+                installed: None,
+            }],
+            remotes: vec![],
+            warnings: vec![],
+        });
+
+        let mut id_map = HashMap::new();
+        id_map.insert(sober_png, 7u8);
+        terminal
+            .draw(|f| {
+                let _ = render_with_placeholders(f, &mut app, Some(&id_map));
+            })
+            .unwrap();
+        let txt = buffer_text(&terminal);
+        assert!(txt.contains('\u{10EEEE}'), "buffer:\n{txt}");
+        assert!(!txt.contains("[no icon]"));
     }
 }

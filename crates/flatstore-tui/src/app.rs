@@ -68,6 +68,7 @@ pub struct TuiApp {
     grid_scroll_row: usize,
     loading: bool,
     status_message: String,
+    env_warning: Option<String>,
     warnings: Vec<String>,
     installed_count: usize,
     page_size: usize,
@@ -108,6 +109,7 @@ impl TuiApp {
             grid_scroll_row: 0,
             loading: true,
             status_message: "Loading catalog...".to_string(),
+            env_warning: None,
             warnings: Vec::new(),
             installed_count: 0,
             page_size: 15,
@@ -145,6 +147,14 @@ impl TuiApp {
 
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    pub fn env_warning(&self) -> Option<&str> {
+        self.env_warning.as_deref()
+    }
+
+    pub fn set_env_warning(&mut self, msg: Option<String>) {
+        self.env_warning = msg;
     }
 
     pub fn total_count(&self) -> usize {

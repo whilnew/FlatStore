@@ -1,12 +1,24 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::process::Command;
 
 use base64::Engine;
 use ratatui::layout::Rect;
 
 const CHUNK_SIZE: usize = 4096;
-const MAX_CACHED_IMAGES: usize = 256;
+const MAX_CACHED_IMAGES: usize = 250;
+const DIACRITICS: [char; 6] = [
+    '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}',
+];
+
+/// Rendering transport mode for Kitty PNG icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KittyMode {
+    Disabled,
+    Direct,
+    TmuxPassthrough,
+}
 
 /// Target screen box for rendering an icon in `IconGrid`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +36,62 @@ pub fn detect_kitty() -> bool {
 /// Pure helper checking non-empty `KITTY_WINDOW_ID`.
 pub fn detect_kitty_window_id(kitty_window_id: Option<&str>) -> bool {
     kitty_window_id.is_some_and(|v| !v.is_empty())
+}
+
+/// Returns `true` when running inside a `tmux` session.
+pub fn in_tmux() -> bool {
+    std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
+}
+
+/// Checks whether `tmux` has `allow-passthrough` set to `on` or `all`.
+pub fn check_tmux_passthrough() -> bool {
+    let Ok(out) = Command::new("tmux")
+        .args(["show", "-Apv", "allow-passthrough"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    matches!(text.trim(), "on" | "all")
+}
+
+/// Determines the active [`KittyMode`] and an optional environment guidance warning.
+pub fn detect_kitty_mode() -> (KittyMode, Option<String>) {
+    if !detect_kitty() {
+        return (KittyMode::Disabled, None);
+    }
+    if in_tmux() {
+        if check_tmux_passthrough() {
+            (KittyMode::TmuxPassthrough, None)
+        } else {
+            (
+                KittyMode::Disabled,
+                Some(
+                    "Inside tmux with allow-passthrough off — run: tmux set -g allow-passthrough on"
+                        .to_string(),
+                ),
+            )
+        }
+    } else {
+        (KittyMode::Direct, None)
+    }
+}
+
+/// Wraps an escape sequence inside `tmux` DCS passthrough (`\x1bPtmux;...\x1b\\`).
+pub fn wrap_tmux_passthrough(seq: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(seq.len() + 16);
+    out.extend_from_slice(b"\x1bPtmux;");
+    for &b in seq {
+        if b == 0x1b {
+            out.push(0x1b);
+        }
+        out.push(b);
+    }
+    out.extend_from_slice(b"\x1b\\");
+    out
 }
 
 /// Encodes raw PNG bytes into chunked Kitty `a=t,f=100` transmit APC sequences.
@@ -63,6 +131,22 @@ pub fn encode_place_image(id: u32, x: u16, y: u16, cols: u16, rows: u16) -> Vec<
     format!("\x1b[{row};{col}H\x1b_Ga=p,i={id},p=1,c={cols},r={rows},C=1,q=2\x1b\\").into_bytes()
 }
 
+/// Encodes a virtual placement (`U=1`) used with Kitty Unicode Placeholders.
+pub fn encode_virtual_place(id: u32, cols: u16, rows: u16) -> Vec<u8> {
+    format!("\x1b_Ga=p,i={id},p=1,U=1,c={cols},r={rows},q=2\x1b\\").into_bytes()
+}
+
+/// Builds a Kitty Unicode Placeholder symbol (`U+10EEEE` + row/col diacritics) for `(row, col)`.
+pub fn placeholder_symbol(row: usize, col: usize) -> Option<String> {
+    let r = *DIACRITICS.get(row)?;
+    let c = *DIACRITICS.get(col)?;
+    let mut s = String::with_capacity(8);
+    s.push('\u{10EEEE}');
+    s.push(r);
+    s.push(c);
+    Some(s)
+}
+
 /// Clears all visible Kitty placements while keeping transmitted image data in terminal RAM.
 pub fn encode_clear_placements() -> &'static [u8] {
     b"\x1b_Ga=d,d=a,q=2\x1b\\"
@@ -79,17 +163,26 @@ fn encode_delete_id(id: u32) -> Vec<u8> {
 
 /// Manages Kitty PNG image transmission, LRU eviction, and screen placement updates.
 pub struct KittyRenderer {
-    supported: bool,
-    next_id: u32,
-    cache: HashMap<PathBuf, u32>,
+    mode: KittyMode,
+    next_id: u8,
+    cache: HashMap<PathBuf, u8>,
     order: VecDeque<PathBuf>,
     has_placements: bool,
 }
 
 impl KittyRenderer {
+    #[cfg(test)]
     pub fn new(supported: bool) -> Self {
+        Self::new_with_mode(if supported {
+            KittyMode::Direct
+        } else {
+            KittyMode::Disabled
+        })
+    }
+
+    pub fn new_with_mode(mode: KittyMode) -> Self {
         Self {
-            supported,
+            mode,
             next_id: 1,
             cache: HashMap::new(),
             order: VecDeque::new(),
@@ -97,16 +190,35 @@ impl KittyRenderer {
         }
     }
 
+    pub fn placeholder_ids(&self) -> &HashMap<PathBuf, u8> {
+        &self.cache
+    }
+
+    /// Synchronizes Kitty graphics output for the frame.
+    ///
+    /// Returns `Ok(true)` in [`KittyMode::TmuxPassthrough`] if any new placeholder IDs were
+    /// allocated and require an immediate UI redraw to populate their `U+10EEEE` cells.
     pub fn sync<W: Write>(
         &mut self,
         writer: &mut W,
         should_render_icons: bool,
         placements: &[IconPlacement],
-    ) -> io::Result<()> {
-        if !self.supported {
-            return Ok(());
+    ) -> io::Result<bool> {
+        match self.mode {
+            KittyMode::Disabled => Ok(false),
+            KittyMode::Direct => self.sync_direct(writer, should_render_icons, placements),
+            KittyMode::TmuxPassthrough => {
+                self.sync_tmux(writer, should_render_icons, placements)
+            }
         }
+    }
 
+    fn sync_direct<W: Write>(
+        &mut self,
+        writer: &mut W,
+        should_render_icons: bool,
+        placements: &[IconPlacement],
+    ) -> io::Result<bool> {
         if self.has_placements {
             writer.write_all(encode_clear_placements())?;
             self.has_placements = false;
@@ -114,7 +226,7 @@ impl KittyRenderer {
 
         if !should_render_icons {
             writer.flush()?;
-            return Ok(());
+            return Ok(false);
         }
 
         for placement in placements {
@@ -124,11 +236,11 @@ impl KittyRenderer {
             let Some(path) = placement.path.as_ref() else {
                 continue;
             };
-            let Some(id) = self.ensure_transmitted(writer, path)? else {
+            let Some((id, _)) = self.ensure_transmitted(writer, path, false)? else {
                 continue;
             };
             writer.write_all(&encode_place_image(
-                id,
+                u32::from(id),
                 placement.area.x,
                 placement.area.y,
                 placement.area.width,
@@ -137,16 +249,63 @@ impl KittyRenderer {
             self.has_placements = true;
         }
 
-        writer.flush()
+        writer.flush()?;
+        Ok(false)
+    }
+
+    fn sync_tmux<W: Write>(
+        &mut self,
+        writer: &mut W,
+        should_render_icons: bool,
+        placements: &[IconPlacement],
+    ) -> io::Result<bool> {
+        if !should_render_icons {
+            return Ok(false);
+        }
+
+        let mut newly_allocated = false;
+        for placement in placements {
+            if placement.area.width == 0 || placement.area.height == 0 {
+                continue;
+            }
+            let Some(path) = placement.path.as_ref() else {
+                continue;
+            };
+            if let Some((id, is_new)) = self.ensure_transmitted(writer, path, true)? {
+                if is_new {
+                    let vp = encode_virtual_place(
+                        u32::from(id),
+                        placement.area.width,
+                        placement.area.height,
+                    );
+                    writer.write_all(&wrap_tmux_passthrough(&vp))?;
+                    newly_allocated = true;
+                }
+            }
+        }
+
+        if newly_allocated {
+            writer.flush()?;
+        }
+        Ok(newly_allocated)
+    }
+
+    fn write_cmd<W: Write>(writer: &mut W, cmd: &[u8], wrap_tmux: bool) -> io::Result<()> {
+        if wrap_tmux {
+            writer.write_all(&wrap_tmux_passthrough(cmd))
+        } else {
+            writer.write_all(cmd)
+        }
     }
 
     fn ensure_transmitted<W: Write>(
         &mut self,
         writer: &mut W,
         path: &PathBuf,
-    ) -> io::Result<Option<u32>> {
+        wrap_tmux: bool,
+    ) -> io::Result<Option<(u8, bool)>> {
         if let Some(&id) = self.cache.get(path) {
-            return Ok(Some(id));
+            return Ok(Some((id, false)));
         }
         let Ok(bytes) = std::fs::read(path) else {
             return Ok(None);
@@ -155,20 +314,35 @@ impl KittyRenderer {
             return Ok(None);
         }
 
-        if self.cache.len() >= MAX_CACHED_IMAGES {
+        let id = if self.cache.len() >= MAX_CACHED_IMAGES {
             if let Some(evicted) = self.order.pop_front() {
                 if let Some(old_id) = self.cache.remove(&evicted) {
-                    writer.write_all(&encode_delete_id(old_id))?;
+                    Self::write_cmd(writer, &encode_delete_id(u32::from(old_id)), wrap_tmux)?;
+                    old_id
+                } else {
+                    self.alloc_next_id()
                 }
+            } else {
+                self.alloc_next_id()
             }
-        }
+        } else {
+            self.alloc_next_id()
+        };
 
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        writer.write_all(&encode_transmit_png(id, &bytes))?;
+        Self::write_cmd(writer, &encode_transmit_png(u32::from(id), &bytes), wrap_tmux)?;
         self.cache.insert(path.clone(), id);
         self.order.push_back(path.clone());
-        Ok(Some(id))
+        Ok(Some((id, true)))
+    }
+
+    fn alloc_next_id(&mut self) -> u8 {
+        let id = self.next_id;
+        self.next_id = if self.next_id >= MAX_CACHED_IMAGES as u8 {
+            1
+        } else {
+            self.next_id + 1
+        };
+        id
     }
 }
 
@@ -236,5 +410,54 @@ mod tests {
         renderer.sync(&mut out3, false, &[]).unwrap();
         let s3 = String::from_utf8(out3).unwrap();
         assert_eq!(s3, "\x1b_Ga=d,d=a,q=2\x1b\\");
+    }
+
+    #[test]
+    fn wraps_apc_for_tmux_passthrough_and_builds_placeholder_symbols() {
+        let wrapped = wrap_tmux_passthrough(b"\x1b_Ga=d,d=A,q=2\x1b\\");
+        assert_eq!(
+            wrapped,
+            b"\x1bPtmux;\x1b\x1b_Ga=d,d=A,q=2\x1b\x1b\\\x1b\\"
+        );
+
+        let vplace = String::from_utf8(encode_virtual_place(7, 6, 3)).unwrap();
+        assert_eq!(vplace, "\x1b_Ga=p,i=7,p=1,U=1,c=6,r=3,q=2\x1b\\");
+
+        assert_eq!(
+            placeholder_symbol(0, 0).as_deref(),
+            Some("\u{10EEEE}\u{0305}\u{0305}")
+        );
+        assert_eq!(
+            placeholder_symbol(2, 5).as_deref(),
+            Some("\u{10EEEE}\u{030E}\u{033D}")
+        );
+        assert_eq!(placeholder_symbol(6, 0), None);
+    }
+
+    #[test]
+    fn kitty_renderer_tmux_mode_transmits_wrapped_png_and_returns_u8_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let icon = tmp.path().join("app.png");
+        std::fs::write(&icon, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let mut renderer = KittyRenderer::new_with_mode(KittyMode::TmuxPassthrough);
+        let placements = vec![IconPlacement {
+            path: Some(icon.clone()),
+            area: Rect::new(2, 4, 6, 3),
+        }];
+
+        let mut out = Vec::new();
+        let transmitted = renderer.sync(&mut out, true, &placements).unwrap();
+        assert!(transmitted);
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("\x1bPtmux;\x1b\x1b_Ga=t,f=100"));
+        assert!(s.contains("U=1,c=6,r=3"));
+        assert_eq!(renderer.placeholder_ids().get(&icon), Some(&1u8));
+
+        // Second sync does not re-transmit or report new IDs
+        let mut out2 = Vec::new();
+        let transmitted2 = renderer.sync(&mut out2, true, &placements).unwrap();
+        assert!(!transmitted2);
+        assert!(out2.is_empty());
     }
 }

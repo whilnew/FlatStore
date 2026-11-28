@@ -8,7 +8,9 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use crate::kitty::{detect_kitty, encode_delete_all};
+use crate::kitty::{
+    check_tmux_passthrough, detect_kitty, encode_delete_all, in_tmux, wrap_tmux_passthrough,
+};
 
 static PANIC_HOOK_ONCE: Once = Once::new();
 
@@ -40,7 +42,13 @@ fn restore_terminal_raw() {
         || {
             if detect_kitty() {
                 let mut out = io::stdout();
-                let _ = out.write_all(encode_delete_all());
+                if in_tmux() {
+                    if check_tmux_passthrough() {
+                        let _ = out.write_all(&wrap_tmux_passthrough(encode_delete_all()));
+                    }
+                } else {
+                    let _ = out.write_all(encode_delete_all());
+                }
                 let _ = out.flush();
             }
             execute!(io::stdout(), crossterm::cursor::Show)
