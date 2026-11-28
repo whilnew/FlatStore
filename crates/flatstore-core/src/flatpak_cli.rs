@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -47,7 +48,17 @@ pub fn parse_remotes_tsv(output: &str) -> Vec<RemoteInfo> {
         .collect()
 }
 
-/// Parses `LC_ALL=C flatpak list --app --columns=application,name,version,origin,installation,arch,branch`.
+fn normalize_size(raw: &str) -> Option<String> {
+    let cleaned = raw.replace('\u{00A0}', " ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "?" {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Parses `LC_ALL=C flatpak list --app --columns=application,name,version,origin,installation,arch,branch,size`.
 pub fn parse_installed_tsv(output: &str) -> Vec<InstalledApp> {
     output
         .lines()
@@ -67,6 +78,7 @@ pub fn parse_installed_tsv(output: &str) -> Vec<InstalledApp> {
             let installation = cols.get(4).copied().unwrap_or("system");
             let arch = cols.get(5).copied().unwrap_or("").trim();
             let branch = cols.get(6).copied().unwrap_or("").trim();
+            let installed_size = cols.get(7).copied().and_then(normalize_size);
             Some(InstalledApp {
                 id: id.to_string(),
                 name: name.to_string(),
@@ -75,9 +87,51 @@ pub fn parse_installed_tsv(output: &str) -> Vec<InstalledApp> {
                 scope: parse_scope(installation),
                 arch: arch.to_string(),
                 branch: branch.to_string(),
+                installed_size,
             })
         })
         .collect()
+}
+
+/// Cached download and installed sizes keyed by `(app_id, origin, scope)`.
+pub type RemoteSizeMap = HashMap<(String, String, InstallScope), (Option<String>, Option<String>)>;
+
+/// Parses `LC_ALL=C flatpak remote-ls --cached --app <scope_flag> --columns=application,origin,download-size,installed-size`.
+pub fn parse_remote_sizes_tsv(output: &str, scope: InstallScope, out: &mut RemoteSizeMap) {
+    for line in output.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        let Some(id) = cols.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let origin = cols.get(1).copied().unwrap_or("").trim();
+        let download_size = cols.get(2).copied().and_then(normalize_size);
+        let installed_size = cols.get(3).copied().and_then(normalize_size);
+        out.entry((id.to_string(), origin.to_string(), scope))
+            .or_insert((download_size, installed_size));
+    }
+}
+
+/// Reads cached download and installed sizes for catalog apps without hitting the network.
+pub fn list_remote_sizes() -> (RemoteSizeMap, Vec<String>) {
+    let mut map = RemoteSizeMap::new();
+    let mut warnings = Vec::new();
+    for scope in [InstallScope::System, InstallScope::User] {
+        match run_flatpak(&[
+            "remote-ls",
+            "--cached",
+            "--app",
+            scope.flatpak_flag(),
+            "--columns=application,origin,download-size,installed-size",
+        ]) {
+            Ok(stdout) => parse_remote_sizes_tsv(&stdout, scope, &mut map),
+            Err(err) => warnings.push(format!("flatpak remote-ls ({}): {err}", scope.short_label())),
+        }
+    }
+    (map, warnings)
 }
 
 /// Parses INI-like output from `flatpak info --show-permissions`.
@@ -153,7 +207,7 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, CoreError> {
     let stdout = run_flatpak(&[
         "list",
         "--app",
-        "--columns=application,name,version,origin,installation,arch,branch",
+        "--columns=application,name,version,origin,installation,arch,branch,size",
     ])?;
     Ok(parse_installed_tsv(&stdout))
 }
@@ -512,14 +566,27 @@ mod tests {
         assert_eq!(remotes[1].name, "flathub-beta");
         assert_eq!(remotes[1].scope, InstallScope::User);
 
-        let installed_out = "app.zen_browser.zen\tZen\t1.24.3b\tflathub\tsystem\tx86_64\tstable\ncom.example.Tool\tTool\t0.1.0\tflathub-beta\tuser\tx86_64\tbeta\n";
+        let installed_out = "app.zen_browser.zen\tZen\t1.24.3b\tflathub\tsystem\tx86_64\tstable\t441.9\u{00A0}MB\ncom.example.Tool\tTool\t0.1.0\tflathub-beta\tuser\tx86_64\tbeta\n";
         let installed = parse_installed_tsv(installed_out);
         assert_eq!(installed.len(), 2);
         assert_eq!(installed[0].id, "app.zen_browser.zen");
         assert_eq!(installed[0].scope, InstallScope::System);
+        assert_eq!(installed[0].installed_size.as_deref(), Some("441.9 MB"));
         assert_eq!(installed[1].id, "com.example.Tool");
         assert_eq!(installed[1].scope, InstallScope::User);
         assert_eq!(installed[1].branch, "beta");
+        assert_eq!(installed[1].installed_size, None);
+
+        let mut sizes = RemoteSizeMap::new();
+        parse_remote_sizes_tsv(
+            "org.gimp.GIMP\tflathub\t210.4\u{00A0}MB\t540.2\u{00A0}MB\n",
+            InstallScope::System,
+            &mut sizes,
+        );
+        assert_eq!(
+            sizes.get(&("org.gimp.GIMP".into(), "flathub".into(), InstallScope::System)),
+            Some(&(Some("210.4 MB".into()), Some("540.2 MB".into())))
+        );
     }
 
     #[test]

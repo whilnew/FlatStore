@@ -135,6 +135,8 @@ mod tests {
             license: None,
             homepage: None,
             latest_version: None,
+            download_size: None,
+            installed_size: None,
             runtime: None,
             categories: Vec::new(),
             icon_name: None,
@@ -152,6 +154,7 @@ mod tests {
                     scope: InstallScope::System,
                     arch: "x86_64".into(),
                     branch: "stable".into(),
+                    installed_size: None,
                 })
             } else {
                 None

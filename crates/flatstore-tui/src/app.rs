@@ -1638,6 +1638,8 @@ mod tests {
                 license: Some("MPL-2.0".into()),
                 homepage: Some("https://zen-browser.app".into()),
                 latest_version: Some("1.24.3b".into()),
+                download_size: None,
+                installed_size: None,
                 runtime: Some("org.freedesktop.Platform/x86_64/25.08".into()),
                 categories: vec!["Network".into()],
                 icon_name: None,
@@ -1654,6 +1656,7 @@ mod tests {
                     scope: InstallScope::User,
                     arch: "x86_64".into(),
                     branch: "stable".into(),
+                    installed_size: None,
                 }),
             },
             AppEntry {
@@ -1665,6 +1668,8 @@ mod tests {
                 license: None,
                 homepage: None,
                 latest_version: Some("3.0.0".into()),
+                download_size: None,
+                installed_size: None,
                 runtime: None,
                 categories: vec![],
                 icon_name: None,
@@ -1684,6 +1689,8 @@ mod tests {
                 license: None,
                 homepage: None,
                 latest_version: None,
+                download_size: None,
+                installed_size: None,
                 runtime: None,
                 categories: vec![],
                 icon_name: None,
@@ -2134,6 +2141,7 @@ mod tests {
             scope: InstallScope::User,
             arch: "x86_64".into(),
             branch: "stable".into(),
+            installed_size: None,
         });
         app.apply_worker_event(WorkerEvent::CatalogLoaded {
             apps: updated_apps,

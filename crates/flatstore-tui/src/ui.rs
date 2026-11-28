@@ -1574,6 +1574,7 @@ fn render_detail(
     push_meta_line(&mut body_lines, "Installs", installs_label.as_deref());
     push_meta_line(&mut body_lines, "License", entry.license.as_deref());
     push_meta_line(&mut body_lines, "Latest", entry.latest_version.as_deref());
+    push_meta_line(&mut body_lines, "Size", entry.size_display().as_deref());
     push_meta_line(&mut body_lines, "Runtime", entry.runtime.as_deref());
     push_meta_line(&mut body_lines, "Homepage", entry.homepage.as_deref());
     if !entry.categories.is_empty() {
@@ -1765,6 +1766,8 @@ mod tests {
                 license: Some("MPL-2.0".into()),
                 homepage: Some("https://zen-browser.app".into()),
                 latest_version: Some("1.24.3b".into()),
+                download_size: Some("110.2 MB".into()),
+                installed_size: Some("441.9 MB".into()),
                 runtime: None,
                 categories: vec!["Network".into()],
                 icon_name: None,
@@ -1781,6 +1784,7 @@ mod tests {
                     scope: InstallScope::User,
                     arch: "x86_64".into(),
                     branch: "stable".into(),
+                    installed_size: Some("441.9 MB".into()),
                 }),
             }],
             remotes: vec![],
@@ -1804,6 +1808,8 @@ mod tests {
         let detail_txt = buffer_text(&terminal);
         assert!(detail_txt.contains("app.zen_browser.zen"));
         assert!(detail_txt.contains("Full description"));
+        assert!(detail_txt.contains("Size"));
+        assert!(detail_txt.contains("441.9 MB installed (110.2 MB download)"));
     }
 
     #[test]
@@ -1842,6 +1848,8 @@ mod tests {
                 license: None,
                 homepage: None,
                 latest_version: Some("1.0".into()),
+                download_size: None,
+                installed_size: None,
                 runtime: None,
                 categories: vec![],
                 icon_name: None,
@@ -1894,6 +1902,8 @@ mod tests {
                     license: None,
                     homepage: None,
                     latest_version: Some("1.8".into()),
+                    download_size: None,
+                    installed_size: None,
                     runtime: None,
                     categories: vec![],
                     icon_name: Some("org.vinegarhq.Sober.png".into()),
@@ -1913,6 +1923,8 @@ mod tests {
                     license: None,
                     homepage: None,
                     latest_version: Some("161".into()),
+                    download_size: None,
+                    installed_size: None,
                     runtime: None,
                     categories: vec![],
                     icon_name: None,
@@ -1995,6 +2007,8 @@ mod tests {
                 license: None,
                 homepage: None,
                 latest_version: Some("1.8".into()),
+                download_size: None,
+                installed_size: None,
                 runtime: None,
                 categories: vec![],
                 icon_name: Some("org.vinegarhq.Sober.png".into()),
@@ -2041,6 +2055,8 @@ mod tests {
                     license: None,
                     homepage: None,
                     latest_version: Some("1.0.171".into()),
+                    download_size: None,
+                    installed_size: None,
                     runtime: None,
                     categories: vec![],
                     icon_name: Some("com.discordapp.Discord.png".into()),
@@ -2132,6 +2148,8 @@ mod tests {
                 license: None,
                 homepage: None,
                 latest_version: Some("1.0".into()),
+                download_size: None,
+                installed_size: None,
                 runtime: None,
                 categories: vec![],
                 icon_name: None,
@@ -2197,6 +2215,8 @@ mod tests {
                 license: None,
                 homepage: None,
                 latest_version: Some("3.0".into()),
+                download_size: None,
+                installed_size: None,
                 runtime: None,
                 categories: vec![],
                 icon_name: Some("org.gimp.GIMP.png".into()),
@@ -2298,6 +2318,8 @@ mod tests {
                 license: None,
                 homepage: None,
                 latest_version: Some("0.0.79".into()),
+                download_size: None,
+                installed_size: None,
                 runtime: None,
                 categories: vec!["Network".into()],
                 icon_name: None,
@@ -2356,6 +2378,8 @@ mod tests {
                 license: None,
                 homepage: None,
                 latest_version: Some("1.24".into()),
+                download_size: None,
+                installed_size: None,
                 runtime: None,
                 categories: vec![],
                 icon_name: None,
@@ -2410,6 +2434,8 @@ mod tests {
                 license: None,
                 homepage: None,
                 latest_version: Some("3.0".into()),
+                download_size: None,
+                installed_size: None,
                 runtime: None,
                 categories: vec![],
                 icon_name: Some("org.gimp.GIMP.png".into()),

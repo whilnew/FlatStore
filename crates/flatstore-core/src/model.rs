@@ -51,6 +51,7 @@ pub struct InstalledApp {
     pub scope: InstallScope,
     pub arch: String,
     pub branch: String,
+    pub installed_size: Option<String>,
 }
 
 /// Unified catalog entry combining AppStream metadata and installation state.
@@ -64,6 +65,8 @@ pub struct AppEntry {
     pub license: Option<String>,
     pub homepage: Option<String>,
     pub latest_version: Option<String>,
+    pub download_size: Option<String>,
+    pub installed_size: Option<String>,
     pub runtime: Option<String>,
     pub categories: Vec<String>,
     pub icon_name: Option<String>,
@@ -104,6 +107,8 @@ impl AppEntry {
             } else {
                 Some(app.version.clone())
             },
+            download_size: None,
+            installed_size: app.installed_size.clone(),
             runtime: None,
             categories: Vec::new(),
             icon_name: None,
@@ -113,6 +118,32 @@ impl AppEntry {
             verified: false,
             monthly_downloads: None,
             installed: Some(app),
+        }
+    }
+
+    /// Formats download and/or installed size for the Detail metadata view.
+    pub fn size_display(&self) -> Option<String> {
+        let dl = self
+            .download_size
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let inst = self
+            .installed
+            .as_ref()
+            .and_then(|i| i.installed_size.as_deref())
+            .or(self.installed_size.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match (self.installed.is_some(), dl, inst) {
+            (true, Some(d), Some(i)) => Some(format!("{i} installed ({d} download)")),
+            (true, None, Some(i)) => Some(format!("{i} installed")),
+            (false, Some(d), Some(i)) => Some(format!("{d} download / {i} installed")),
+            (false, Some(d), None) => Some(format!("{d} download")),
+            (false, None, Some(i)) => Some(format!("{i} installed")),
+            (true, Some(d), None) => Some(format!("{d} download")),
+            (_, None, None) => None,
         }
     }
 
@@ -316,7 +347,12 @@ mod tests {
             scope: InstallScope::User,
             arch: "x86_64".into(),
             branch: "stable".into(),
+            installed_size: Some("441.9 MB".into()),
         });
+        assert_eq!(
+            entry.size_display().as_deref(),
+            Some("441.9 MB installed")
+        );
         assert_eq!(
             entry.key(),
             AppKey {
@@ -346,6 +382,7 @@ mod tests {
             scope: InstallScope::System,
             arch: "x86_64".into(),
             branch: "stable".into(),
+            installed_size: None,
         });
         entry.icon_name = Some("app.test.App.png".into());
         entry.icons_dir = Some(icons.clone());

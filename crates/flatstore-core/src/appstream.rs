@@ -192,6 +192,8 @@ impl ComponentBuilder {
             license: self.license.filter(|s| !s.is_empty()),
             homepage: self.homepage.filter(|s| !s.is_empty()),
             latest_version: self.latest_version.filter(|s| !s.is_empty()),
+            download_size: None,
+            installed_size: None,
             runtime: self.runtime.filter(|s| !s.is_empty()),
             categories: self.categories,
             icon_name: self.icon_name.filter(|s| !s.is_empty()),

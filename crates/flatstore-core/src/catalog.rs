@@ -27,6 +27,9 @@ pub fn merge_catalog(mut appstream_apps: Vec<AppEntry>, installed: Vec<Installed
             scope: inst.scope,
         };
         if let Some(&idx) = exact_index.get(&exact_key) {
+            if appstream_apps[idx].installed_size.is_none() {
+                appstream_apps[idx].installed_size = inst.installed_size.clone();
+            }
             appstream_apps[idx].installed = Some(inst);
             continue;
         }
@@ -34,6 +37,9 @@ pub fn merge_catalog(mut appstream_apps: Vec<AppEntry>, installed: Vec<Installed
         if let Some(&template_idx) = remote_index.get(&(inst.id.clone(), inst.origin.clone())) {
             let mut cloned = appstream_apps[template_idx].clone();
             cloned.scope = inst.scope;
+            if inst.installed_size.is_some() {
+                cloned.installed_size = inst.installed_size.clone();
+            }
             cloned.installed = Some(inst);
             extra_entries.push(cloned);
         } else {
@@ -60,6 +66,8 @@ mod tests {
             license: None,
             homepage: None,
             latest_version: Some("1.0.0".into()),
+            download_size: None,
+            installed_size: None,
             runtime: None,
             categories: Vec::new(),
             icon_name: None,
@@ -87,6 +95,7 @@ mod tests {
                 scope: InstallScope::User,
                 arch: "x86_64".into(),
                 branch: "stable".into(),
+                installed_size: None,
             },
             InstalledApp {
                 id: "org.sideload.App".into(),
@@ -96,6 +105,7 @@ mod tests {
                 scope: InstallScope::User,
                 arch: "x86_64".into(),
                 branch: "master".into(),
+                installed_size: None,
             },
         ];
 

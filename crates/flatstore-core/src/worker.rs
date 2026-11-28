@@ -6,8 +6,8 @@ use std::thread::{self, JoinHandle};
 use crate::appstream::{default_roots, load_appstream_catalog};
 use crate::catalog::merge_catalog;
 use crate::flatpak_cli::{
-    inspect_permissions, list_installed_apps, list_remotes, list_updates, preview_unused,
-    run_lifecycle_op, save_and_inspect_permissions,
+    inspect_permissions, list_installed_apps, list_remote_sizes, list_remotes, list_updates,
+    preview_unused, run_lifecycle_op, save_and_inspect_permissions,
 };
 use crate::model::{
     AppEntry, InstallScope, LifecycleOp, OverrideChange, PendingUpdate, PermissionReport,
@@ -146,6 +146,23 @@ impl CatalogBackend for SystemBackend {
         };
 
         let mut merged = merge_catalog(appstream_apps, installed);
+        let (remote_sizes, size_warnings) = list_remote_sizes();
+        warnings.extend(size_warnings);
+        for entry in &mut merged {
+            if let Some((dl, inst)) = remote_sizes
+                .get(&(entry.id.clone(), entry.remote.clone(), entry.scope))
+                .or_else(|| {
+                    remote_sizes.get(&(entry.id.clone(), entry.remote.clone(), InstallScope::System))
+                })
+            {
+                if entry.download_size.is_none() {
+                    entry.download_size = dl.clone();
+                }
+                if entry.installed_size.is_none() {
+                    entry.installed_size = inst.clone();
+                }
+            }
+        }
         if let Some(cache_path) = default_cache_path() {
             if let Some(cache) = load_cache(&cache_path) {
                 apply_popularity(&mut merged, &cache.counts);
@@ -441,6 +458,7 @@ mod tests {
                     scope: InstallScope::User,
                     arch: "x86_64".into(),
                     branch: "stable".into(),
+                    installed_size: None,
                 }),
                 AppEntry::minimal_installed(InstalledApp {
                     id: "org.gimp.GIMP".into(),
@@ -450,6 +468,7 @@ mod tests {
                     scope: InstallScope::System,
                     arch: "x86_64".into(),
                     branch: "stable".into(),
+                    installed_size: None,
                 }),
             ];
             let remotes = vec![RemoteInfo {

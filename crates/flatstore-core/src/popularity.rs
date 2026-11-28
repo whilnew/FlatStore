@@ -210,6 +210,7 @@ mod tests {
             scope: InstallScope::System,
             arch: "x86_64".into(),
             branch: "stable".into(),
+            installed_size: None,
         });
         let mut beta_app = AppEntry::minimal_installed(InstalledApp {
             id: "org.mozilla.firefox".into(),
@@ -219,6 +220,7 @@ mod tests {
             scope: InstallScope::System,
             arch: "x86_64".into(),
             branch: "beta".into(),
+            installed_size: None,
         });
 
         let mut counts = HashMap::new();
