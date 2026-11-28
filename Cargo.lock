@@ -333,9 +333,11 @@ name = "flatstore-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "crossterm",
  "flatstore-core",
  "ratatui",
+ "tempfile",
 ]
 
 [[package]]

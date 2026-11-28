@@ -1,4 +1,4 @@
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::sync::Once;
 
 use crossterm::execute;
@@ -7,6 +7,8 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+
+use crate::kitty::{detect_kitty, encode_delete_all};
 
 static PANIC_HOOK_ONCE: Once = Once::new();
 
@@ -35,7 +37,14 @@ where
 fn restore_terminal_raw() {
     run_cleanup_steps(
         disable_raw_mode,
-        || execute!(io::stdout(), crossterm::cursor::Show),
+        || {
+            if detect_kitty() {
+                let mut out = io::stdout();
+                let _ = out.write_all(encode_delete_all());
+                let _ = out.flush();
+            }
+            execute!(io::stdout(), crossterm::cursor::Show)
+        },
         || execute!(io::stdout(), LeaveAlternateScreen),
     );
 }

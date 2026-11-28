@@ -1,4 +1,5 @@
 mod app;
+mod kitty;
 mod terminal;
 mod ui;
 
