@@ -62,10 +62,13 @@ pub fn render_with_placeholders(
                     frame,
                     content_area,
                     &entry,
-                    scroll,
-                    &permissions,
-                    app.kitty_supported() && !overlay_open,
-                    bg_placeholders,
+                    &DetailRenderContext {
+                        scroll,
+                        permissions: &permissions,
+                        kitty_supported: app.kitty_supported() && !overlay_open,
+                        uninstalling: app.is_uninstall_pending(&entry.id),
+                        placeholder_ids: bg_placeholders,
+                    },
                 )
             } else {
                 render_browse(frame, content_area, app, bg_placeholders)
@@ -942,7 +945,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, modal: &ConfirmModal)
                     )),
                     Line::default(),
                     Line::from(Span::styled(
-                        "Enter: Add to Queue   Esc/q: Cancel",
+                        "Enter: Uninstall (background)   Esc/q: Cancel",
                         Style::default().fg(Color::Yellow),
                     )),
                 ],
@@ -981,7 +984,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, modal: &ConfirmModal)
                 )),
                 Line::default(),
                 Line::from(Span::styled(
-                    "Enter: Enqueue Clean Unused   Esc/q: Cancel",
+                    "Enter: Clean Unused (background)   Esc/q: Cancel",
                     Style::default().fg(Color::Yellow),
                 )),
             ],
@@ -1392,15 +1395,24 @@ fn render_placeholder_cells(buf: &mut ratatui::buffer::Buffer, area: Rect, id: u
     }
 }
 
+struct DetailRenderContext<'a> {
+    scroll: u16,
+    permissions: &'a PermissionState,
+    kitty_supported: bool,
+    uninstalling: bool,
+    placeholder_ids: Option<&'a HashMap<PathBuf, u8>>,
+}
+
 fn render_detail(
     frame: &mut Frame<'_>,
     area: Rect,
     entry: &AppEntry,
-    scroll: u16,
-    permissions: &PermissionState,
-    kitty_supported: bool,
-    placeholder_ids: Option<&HashMap<PathBuf, u8>>,
+    ctx: &DetailRenderContext<'_>,
 ) -> RenderFrameInfo {
+    let scroll = ctx.scroll;
+    let permissions = ctx.permissions;
+    let kitty_supported = ctx.kitty_supported;
+    let placeholder_ids = ctx.placeholder_ids;
     let mut frame_info = RenderFrameInfo::default();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -1459,7 +1471,9 @@ fn render_detail(
     let header_inner = header_block.inner(chunks[1]);
     frame.render_widget(header_block, chunks[1]);
 
-    let (action_label, action_color) = if entry.installed.is_some() {
+    let (action_label, action_color) = if ctx.uninstalling {
+        ("Uninstalling...", Color::DarkGray)
+    } else if entry.installed.is_some() {
         ("Uninstall (Enter)", Color::Yellow)
     } else {
         ("Install (Enter)", Color::Green)

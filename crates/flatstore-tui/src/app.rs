@@ -166,6 +166,15 @@ pub enum View {
     CleanUnused,
 }
 
+/// Silent background lifecycle operation (`Uninstall`, `CleanUnused`) tracked without the Install modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BackgroundTask {
+    task_id: u64,
+    op: LifecycleOp,
+    title: String,
+    active: bool,
+}
+
 /// Pure, testable TUI state machine.
 pub struct TuiApp {
     apps: Vec<AppEntry>,
@@ -192,6 +201,7 @@ pub struct TuiApp {
     should_quit: bool,
     next_task_id: u64,
     tasks: Vec<TaskQueueItem>,
+    background_tasks: Vec<BackgroundTask>,
     queue_modal_open: bool,
     queue_scroll: usize,
     confirm_modal: Option<ConfirmModal>,
@@ -254,6 +264,7 @@ impl TuiApp {
             should_quit: false,
             next_task_id: 1,
             tasks: Vec::new(),
+            background_tasks: Vec::new(),
             queue_modal_open: false,
             queue_scroll: 0,
             confirm_modal: None,
@@ -494,6 +505,12 @@ impl TuiApp {
         }
     }
 
+    pub fn is_uninstall_pending(&self, app_id: &str) -> bool {
+        self.background_tasks
+            .iter()
+            .any(|b| b.op.target_app_id() == Some(app_id))
+    }
+
     pub fn drain_worker_commands(&mut self) -> Vec<WorkerCommand> {
         std::mem::take(&mut self.pending_commands)
     }
@@ -526,6 +543,19 @@ impl TuiApp {
         WorkerCommand::EnqueueOp { task_id, op }
     }
 
+    fn enqueue_background_op(&mut self, op: LifecycleOp, title: String) -> WorkerCommand {
+        let task_id = self.next_task_id;
+        self.next_task_id += 1;
+        self.status_message = format!("{}: {}...", op.short_label(), title);
+        self.background_tasks.push(BackgroundTask {
+            task_id,
+            op: op.clone(),
+            title,
+            active: false,
+        });
+        WorkerCommand::EnqueueOp { task_id, op }
+    }
+
     fn configured_scopes_for_remote(&self, remote: &str, fallback: InstallScope) -> Vec<InstallScope> {
         let mut scopes: Vec<InstallScope> = Vec::new();
         for r in &self.remotes {
@@ -543,6 +573,10 @@ impl TuiApp {
         let Some(entry) = self.find_by_key(key).cloned() else {
             return;
         };
+        if self.is_uninstall_pending(&entry.id) {
+            self.status_message = format!("Already uninstalling {}...", entry.name);
+            return;
+        }
         let icon_path = entry.resolve_icon_path();
         if entry.installed.is_some() {
             self.confirm_modal = Some(ConfirmModal::Uninstall {
@@ -663,6 +697,13 @@ impl TuiApp {
                 if let Some(item) = self.tasks.iter_mut().find(|t| t.task_id == task_id) {
                     item.status = TaskStatus::Running;
                     item.status_line = "Starting...".into();
+                } else if let Some(bg) = self
+                    .background_tasks
+                    .iter_mut()
+                    .find(|b| b.task_id == task_id)
+                {
+                    bg.active = true;
+                    self.status_message = format!("Running {}: {}...", bg.op.short_label(), bg.title);
                 }
                 self.clamp_queue_scroll();
             }
@@ -676,6 +717,12 @@ impl TuiApp {
                     if let Some(pct) = percent {
                         item.percent = Some(pct);
                     }
+                } else if self
+                    .background_tasks
+                    .iter()
+                    .any(|b| b.task_id == task_id)
+                {
+                    self.status_message = line;
                 }
             }
             WorkerEvent::OpFinished {
@@ -701,6 +748,17 @@ impl TuiApp {
                             finished_update_ref = Some((ref_id.clone(), *scope));
                         }
                     }
+                } else if let Some(pos) = self
+                    .background_tasks
+                    .iter()
+                    .position(|b| b.task_id == task_id)
+                {
+                    let bg = self.background_tasks.remove(pos);
+                    if ok {
+                        if let Some(app_id) = bg.op.target_app_id() {
+                            finished_app_id = Some(app_id.to_string());
+                        }
+                    }
                 }
                 if let Some(app_id) = finished_app_id {
                     self.detail_needs_perm_refresh = Some(app_id);
@@ -715,10 +773,11 @@ impl TuiApp {
                         self.updates_state.select(Some(sel.min(len - 1)));
                     }
                 }
-                let queue_idle = !self
-                    .tasks
-                    .iter()
-                    .any(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Running));
+                let queue_idle = self.background_tasks.is_empty()
+                    && !self
+                        .tasks
+                        .iter()
+                        .any(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Running));
                 if ok && queue_idle {
                     match self.view {
                         View::Updates => {
@@ -1253,16 +1312,15 @@ impl TuiApp {
                 ConfirmModal::Uninstall {
                     key,
                     app_name,
-                    icon_path,
+                    icon_path: _,
                     delete_data,
-                } => Some(self.enqueue_op(
+                } => Some(self.enqueue_background_op(
                     LifecycleOp::Uninstall {
                         app_id: key.id,
                         scope: key.scope,
                         delete_data,
                     },
                     app_name,
-                    icon_path,
                 )),
                 ConfirmModal::UpdateAll { .. } => {
                     let updates = self.updates.clone();
@@ -1277,10 +1335,9 @@ impl TuiApp {
                     self.pending_commands.extend(it);
                     first
                 }
-                ConfirmModal::CleanUnused { .. } => Some(self.enqueue_op(
+                ConfirmModal::CleanUnused { .. } => Some(self.enqueue_background_op(
                     LifecycleOp::CleanUnused,
                     "Unused Flatpak Runtimes".into(),
-                    None,
                 )),
             },
             _ => {
@@ -1911,30 +1968,25 @@ mod tests {
         assert!(app.confirm_modal().is_none());
         assert!(app.queue_modal_open());
 
-        // Toggle queue closed, return to Browse, select installed Zen app, queue Uninstall --delete-data
+        // Toggle queue closed, return to Browse, select second uninstalled app (Quad), queue #2 Install
         app.handle_key(key(KeyCode::Char('i')));
         assert!(!app.queue_modal_open());
         app.handle_key(key(KeyCode::Esc)); // back to Browse
-        app.handle_key(key(KeyCode::Char('j'))); // Quad
-        app.handle_key(key(KeyCode::Char('j'))); // Zen
-        assert_eq!(app.selected_entry().unwrap().id, "app.zen_browser.zen");
+        app.handle_key(key(KeyCode::Char('j'))); // Quad (uninstalled)
+        assert_eq!(app.selected_entry().unwrap().id, "org.quad.Tool");
         app.handle_key(key(KeyCode::Enter)); // Detail
-        app.handle_key(key(KeyCode::Enter)); // Uninstall confirm modal
-        app.handle_key(key(KeyCode::Char(' '))); // toggle --delete-data
+        app.handle_key(key(KeyCode::Enter)); // Install confirm modal
         let cmd2 = app.handle_key(key(KeyCode::Enter));
         assert!(matches!(
             cmd2,
             Some(WorkerCommand::EnqueueOp {
                 task_id: 2,
-                op: flatstore_core::model::LifecycleOp::Uninstall {
-                    delete_data: true,
-                    ..
-                }
+                op: flatstore_core::model::LifecycleOp::Install { .. }
             })
         ));
         assert!(app.queue_modal_open());
 
-        // Simulate worker progress
+        // Simulate worker progress across both queued installs
         app.apply_worker_event(WorkerEvent::OpStarted { task_id: 1 });
         app.apply_worker_event(WorkerEvent::OpProgress {
             task_id: 1,
@@ -1956,6 +2008,41 @@ mod tests {
         app.apply_worker_event(WorkerEvent::OpStarted { task_id: 2 });
         assert_eq!(app.active_task().unwrap().task_id, 2);
         assert!(app.queued_tasks().is_empty());
+        app.apply_worker_event(WorkerEvent::OpFinished {
+            task_id: 2,
+            ok: true,
+            summary: "Installed".into(),
+        });
+        app.handle_key(key(KeyCode::Char('i'))); // close queue modal
+
+        // Uninstall runs silently in background WITHOUT opening Install & Task Queue modal
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('j'))); // Zen (installed)
+        assert_eq!(app.selected_entry().unwrap().id, "app.zen_browser.zen");
+        app.handle_key(key(KeyCode::Enter)); // Detail
+        app.handle_key(key(KeyCode::Enter)); // Uninstall confirm modal
+        app.handle_key(key(KeyCode::Char(' '))); // toggle --delete-data
+        let cmd3 = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            cmd3,
+            Some(WorkerCommand::EnqueueOp {
+                task_id: 3,
+                op: flatstore_core::model::LifecycleOp::Uninstall {
+                    delete_data: true,
+                    ..
+                }
+            })
+        ));
+        assert!(!app.queue_modal_open());
+        assert!(app.is_uninstall_pending("app.zen_browser.zen"));
+        assert!(app.queued_tasks().is_empty());
+        assert_ne!(app.active_task().unwrap().task_id, 3);
+        app.apply_worker_event(WorkerEvent::OpFinished {
+            task_id: 3,
+            ok: true,
+            summary: "Uninstalled".into(),
+        });
+        assert!(!app.is_uninstall_pending("app.zen_browser.zen"));
     }
 
     #[test]
