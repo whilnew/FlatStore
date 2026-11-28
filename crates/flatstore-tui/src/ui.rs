@@ -9,7 +9,8 @@ use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, 
 use ratatui::Frame;
 
 use crate::app::{
-    ConfirmModal, PermissionState, TaskQueueItem, TaskStatus, TuiApp, View, ViewMode,
+    ConfirmModal, PermissionState, SidebarSection, TaskQueueItem, TaskStatus, TuiApp, View,
+    ViewMode,
 };
 use crate::kitty::{placeholder_symbol, IconPlacement};
 
@@ -31,8 +32,19 @@ pub fn render_with_placeholders(
     placeholder_ids: Option<&HashMap<PathBuf, u8>>,
 ) -> RenderFrameInfo {
     let area = frame.area();
+    let content_area = if app.sidebar_open() && area.width >= 60 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(26), Constraint::Min(30)])
+            .split(area);
+        render_sidebar(frame, cols[0], app);
+        cols[1]
+    } else {
+        area
+    };
+
     let mut frame_info = match app.view().clone() {
-        View::Browse => render_browse(frame, area, app, placeholder_ids),
+        View::Browse => render_browse(frame, content_area, app, placeholder_ids),
         View::Detail {
             key,
             scroll,
@@ -41,7 +53,7 @@ pub fn render_with_placeholders(
             if let Some(entry) = app.find_by_key(&key).cloned() {
                 render_detail(
                     frame,
-                    area,
+                    content_area,
                     &entry,
                     scroll,
                     &permissions,
@@ -49,8 +61,16 @@ pub fn render_with_placeholders(
                     placeholder_ids,
                 )
             } else {
-                render_browse(frame, area, app, placeholder_ids)
+                render_browse(frame, content_area, app, placeholder_ids)
             }
+        }
+        View::Updates => {
+            render_updates(frame, content_area, app);
+            RenderFrameInfo::default()
+        }
+        View::CleanUnused => {
+            render_clean_unused(frame, content_area, app);
+            RenderFrameInfo::default()
         }
     };
 
@@ -141,11 +161,15 @@ fn render_browse(
     );
     frame.render_widget(tabs, top[1]);
 
+    let cat_badge = app
+        .active_category()
+        .map(|c| format!(" [{c}]"))
+        .unwrap_or_default();
     let list_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
         .title(format!(
-            " Flat Store — {} ({}) ",
+            " Flat Store{cat_badge} — {} ({}) ",
             app.view_mode().label(),
             app.filtered_count()
         ));
@@ -229,12 +253,13 @@ fn render_browse(
         "h/j/k/l: Grid"
     };
     footer_lines.push(Line::from(Span::styled(
-        format!("/: Search  v: View  i: Queue  Tab: Filter  {nav_hint}  Enter: Details  r: Refresh  q: Quit"),
+        format!("m: Menu  /: Search  v: View  i: Queue  Tab: Filter  {nav_hint}  Enter: Details  r: Refresh  q: Quit"),
         Style::default().fg(Color::DarkGray),
     )));
     let footer = Paragraph::new(footer_lines);
     frame.render_widget(footer, outer[2]);
 
+    // Show centered view_menu relative to full outer `area` passed in (`content_area` here is fine too)
     if app.view_menu_open() {
         frame_info.should_render_icons = false;
         frame_info.icon_placements.clear();
@@ -242,6 +267,316 @@ fn render_browse(
     }
 
     frame_info
+}
+
+fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Menu (m) ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width < 8 || inner.height < 4 {
+        return;
+    }
+
+    let sections = SidebarSection::all_sections();
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(sections.len() + 3);
+    let mut categories_header_added = false;
+
+    for (idx, sec) in sections.iter().enumerate() {
+        if matches!(sec, SidebarSection::Category(_)) && !categories_header_added {
+            categories_header_added = true;
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                " Categories",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+
+        let is_cursor = idx == app.sidebar_cursor();
+        let is_active = sec == app.active_section();
+        let marker = if is_cursor {
+            ">"
+        } else if is_active {
+            "●"
+        } else {
+            " "
+        };
+        let indent = if matches!(sec, SidebarSection::Category(_)) {
+            "  "
+        } else {
+            " "
+        };
+        let style = if is_cursor {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if is_active {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{marker}{indent}{}", sec.label()),
+            style,
+        )));
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        " Enter: Open  Esc/m: Close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let sidebar_widget = Paragraph::new(lines);
+    frame.render_widget(sidebar_widget, inner);
+}
+
+struct ActionHeaderSpec<'a> {
+    pane_title: &'a str,
+    summary_line: String,
+    sub_line: &'a str,
+    btn_label: &'a str,
+    btn_enabled: bool,
+    btn_color: Color,
+}
+
+fn render_action_header(frame: &mut Frame<'_>, area: Rect, spec: ActionHeaderSpec<'_>) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(spec.pane_title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let btn_w = (spec.btn_label.len() as u16 + 4).min(inner.width / 2);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Min(10),
+            Constraint::Length(btn_w),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let info_para = Paragraph::new(vec![
+        Line::from(Span::styled(
+            spec.summary_line,
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            spec.sub_line,
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]);
+    frame.render_widget(info_para, cols[0]);
+
+    let color = if spec.btn_enabled {
+        spec.btn_color
+    } else {
+        Color::DarkGray
+    };
+    let btn_area = Rect::new(
+        cols[1].x,
+        cols[1].y,
+        cols[1].width,
+        3.min(cols[1].height),
+    );
+    let btn = Paragraph::new(Line::from(Span::styled(
+        spec.btn_label,
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    )))
+    .alignment(Alignment::Center)
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(color)),
+    );
+    frame.render_widget(btn, btn_area);
+}
+
+fn render_updates(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5),
+            Constraint::Min(5),
+            Constraint::Length(2),
+        ])
+        .split(area);
+
+    let summary = if app.updates_loading() {
+        "Checking for Flatpak updates...".to_string()
+    } else if let Some(err) = app.updates_error() {
+        format!("Update check failed: {err}")
+    } else {
+        format!("{} update(s) available", app.updates().len())
+    };
+    render_action_header(
+        frame,
+        chunks[0],
+        ActionHeaderSpec {
+            pane_title: " Updates Available ",
+            summary_line: summary,
+            sub_line: "Run flatpak update across installed apps and runtimes",
+            btn_label: "Update All (Enter)",
+            btn_enabled: !app.updates().is_empty(),
+            btn_color: Color::Green,
+        },
+    );
+
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(" Pending Updates ");
+    if app.updates().is_empty() {
+        let msg = if app.updates_loading() {
+            "Checking configured remotes..."
+        } else {
+            "All installed Flatpaks are up to date."
+        };
+        let p = Paragraph::new(Line::from(Span::styled(
+            msg,
+            Style::default().fg(Color::DarkGray),
+        )))
+        .block(list_block);
+        frame.render_widget(p, chunks[1]);
+    } else {
+        let items: Vec<ListItem<'_>> = app
+            .updates()
+            .iter()
+            .map(|u| {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{:<24} ", truncate_chars(&u.name, 24)),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{:<12} ", u.version),
+                        Style::default().fg(Color::Green),
+                    ),
+                    Span::styled(
+                        format!("{} ({}, {})", u.id, u.origin, u.scope.short_label()),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]))
+            })
+            .collect();
+        let list = List::new(items).block(list_block).highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+        frame.render_stateful_widget(list, chunks[1], app.updates_state_mut());
+    }
+
+    let status_text = if let Some(q_badge) = app.queue_status_badge() {
+        format!("{}   |   {q_badge}", app.status_message())
+    } else {
+        app.status_message().to_string()
+    };
+    let footer = Paragraph::new(vec![
+        Line::from(Span::styled(status_text, Style::default().fg(Color::Cyan))),
+        Line::from(Span::styled(
+            "m: Menu  i: Queue  r: Refresh  Enter: Update All  Esc/q: Home",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]);
+    frame.render_widget(footer, chunks[2]);
+}
+
+fn render_clean_unused(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5),
+            Constraint::Min(5),
+            Constraint::Length(2),
+        ])
+        .split(area);
+
+    let summary = if app.unused_loading() {
+        "Scanning for unused runtimes & extensions...".to_string()
+    } else if let Some(err) = app.unused_error() {
+        format!("Scan failed: {err}")
+    } else {
+        format!("{} unused runtime/extension ref(s)", app.unused().len())
+    };
+    render_action_header(
+        frame,
+        chunks[0],
+        ActionHeaderSpec {
+            pane_title: " Unused Runtimes & Extensions ",
+            summary_line: summary,
+            sub_line: "Run flatpak uninstall --unused safely",
+            btn_label: "Clean Unused (Enter)",
+            btn_enabled: !app.unused().is_empty(),
+            btn_color: Color::Yellow,
+        },
+    );
+
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(" Unused Refs ");
+    if app.unused().is_empty() {
+        let msg = if app.unused_loading() {
+            "Scanning system & user installations..."
+        } else {
+            "No unused runtimes or extensions detected."
+        };
+        let p = Paragraph::new(Line::from(Span::styled(
+            msg,
+            Style::default().fg(Color::DarkGray),
+        )))
+        .block(list_block);
+        frame.render_widget(p, chunks[1]);
+    } else {
+        let items: Vec<ListItem<'_>> = app
+            .unused()
+            .iter()
+            .map(|u| {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{:<42} ", truncate_chars(&u.ref_id, 42)),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("({})", u.scope.short_label()),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]))
+            })
+            .collect();
+        let list = List::new(items).block(list_block).highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+        frame.render_stateful_widget(list, chunks[1], app.unused_state_mut());
+    }
+
+    let status_text = if let Some(q_badge) = app.queue_status_badge() {
+        format!("{}   |   {q_badge}", app.status_message())
+    } else {
+        app.status_message().to_string()
+    };
+    let footer = Paragraph::new(vec![
+        Line::from(Span::styled(status_text, Style::default().fg(Color::Cyan))),
+        Line::from(Span::styled(
+            "m: Menu  i: Queue  r: Refresh  Enter: Clean Unused  Esc/q: Home",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]);
+    frame.render_widget(footer, chunks[2]);
 }
 
 fn render_grid(
@@ -1796,5 +2131,62 @@ mod tests {
             name_col <= card_left + 4,
             "expected GIMP pushed flush-left without icon gap in {gimp_line:?}"
         );
+    }
+
+    #[test]
+    fn ui_renders_sidebar_and_updates_screen_with_action_button() {
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut app = TuiApp::new_with_kitty(false);
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: vec![AppEntry {
+                id: "com.discordapp.Discord".into(),
+                name: "Discord".into(),
+                summary: "Chat".into(),
+                description: String::new(),
+                developer: None,
+                license: None,
+                homepage: None,
+                latest_version: Some("0.0.79".into()),
+                runtime: None,
+                categories: vec!["Network".into()],
+                icon_name: None,
+                icons_dir: None,
+                remote: "flathub".into(),
+                scope: InstallScope::System,
+                verified: true,
+                monthly_downloads: Some(150_000),
+                installed: None,
+            }],
+            remotes: vec![],
+            warnings: vec![],
+        });
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        terminal.draw(|f| { let _ = render(f, &mut app); }).unwrap();
+        let with_sidebar = buffer_text(&terminal);
+        assert!(with_sidebar.contains("Menu (m)"), "sidebar:\n{with_sidebar}");
+        assert!(with_sidebar.contains("Home"), "sidebar:\n{with_sidebar}");
+        assert!(with_sidebar.contains("Updates"), "sidebar:\n{with_sidebar}");
+        assert!(with_sidebar.contains("Clean Unused"), "sidebar:\n{with_sidebar}");
+        assert!(with_sidebar.contains("Game"), "sidebar:\n{with_sidebar}");
+
+        // Navigate to Updates and render Update All (Enter) button
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // Installed
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)); // Updates
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.apply_worker_event(WorkerEvent::UpdatesLoaded(Ok(vec![
+            flatstore_core::model::PendingUpdate {
+                id: "com.discordapp.Discord".into(),
+                name: "Discord".into(),
+                version: "0.0.80".into(),
+                origin: "flathub".into(),
+                scope: InstallScope::System,
+            },
+        ])));
+        terminal.draw(|f| { let _ = render(f, &mut app); }).unwrap();
+        let updates_txt = buffer_text(&terminal);
+        assert!(updates_txt.contains("Updates Available"), "updates:\n{updates_txt}");
+        assert!(updates_txt.contains("Update All (Enter)"), "updates:\n{updates_txt}");
+        assert!(updates_txt.contains("Discord"), "updates:\n{updates_txt}");
     }
 }

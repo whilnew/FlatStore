@@ -2,12 +2,62 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use flatstore_core::model::{
-    AppEntry, AppKey, FilterMode, InstallScope, LifecycleOp, PermissionReport, RemoteInfo,
+    AppEntry, AppKey, FilterMode, InstallScope, LifecycleOp, PendingUpdate, PermissionReport,
+    RemoteInfo, UnusedRef,
 };
 use flatstore_core::popularity::apply_popularity;
-use flatstore_core::search::filter_apps;
+use flatstore_core::search::filter_apps_with_category;
 use flatstore_core::worker::{WorkerCommand, WorkerEvent};
 use ratatui::widgets::ListState;
+
+/// Curated top-level AppStream categories shown in the global Sidebar.
+pub const SIDEBAR_CATEGORIES: &[&str] = &[
+    "AudioVideo",
+    "Development",
+    "Education",
+    "Game",
+    "Graphics",
+    "Network",
+    "Office",
+    "Science",
+    "System",
+    "Utility",
+];
+
+/// Navigable top-level sections in the global Left Sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidebarSection {
+    Home,
+    Installed,
+    Updates,
+    CleanUnused,
+    Category(String),
+}
+
+impl SidebarSection {
+    pub fn all_sections() -> Vec<Self> {
+        let mut items = vec![
+            Self::Home,
+            Self::Installed,
+            Self::Updates,
+            Self::CleanUnused,
+        ];
+        for cat in SIDEBAR_CATEGORIES {
+            items.push(Self::Category((*cat).to_string()));
+        }
+        items
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Home => "Home".into(),
+            Self::Installed => "Installed".into(),
+            Self::Updates => "Updates".into(),
+            Self::CleanUnused => "Clean Unused".into(),
+            Self::Category(c) => c.clone(),
+        }
+    }
+}
 
 /// Lifecycle state of an entry in the global task queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,11 +97,9 @@ pub enum ConfirmModal {
         icon_path: Option<PathBuf>,
         delete_data: bool,
     },
-    #[allow(dead_code)] // Constructed in Updates / CleanUnused screens
     UpdateAll {
         count: usize,
     },
-    #[allow(dead_code)]
     CleanUnused {
         count: usize,
     },
@@ -100,6 +148,8 @@ pub enum View {
         scroll: u16,
         permissions: PermissionState,
     },
+    Updates,
+    CleanUnused,
 }
 
 /// Pure, testable TUI state machine.
@@ -133,6 +183,18 @@ pub struct TuiApp {
     confirm_modal: Option<ConfirmModal>,
     pending_commands: Vec<WorkerCommand>,
     detail_needs_perm_refresh: Option<String>,
+    sidebar_open: bool,
+    sidebar_cursor: usize,
+    active_section: SidebarSection,
+    active_category: Option<String>,
+    updates: Vec<PendingUpdate>,
+    updates_loading: bool,
+    updates_error: Option<String>,
+    updates_state: ListState,
+    unused: Vec<UnusedRef>,
+    unused_loading: bool,
+    unused_error: Option<String>,
+    unused_state: ListState,
 }
 
 impl Default for TuiApp {
@@ -182,6 +244,18 @@ impl TuiApp {
             confirm_modal: None,
             pending_commands: Vec::new(),
             detail_needs_perm_refresh: None,
+            sidebar_open: false,
+            sidebar_cursor: 0,
+            active_section: SidebarSection::Home,
+            active_category: None,
+            updates: Vec::new(),
+            updates_loading: false,
+            updates_error: None,
+            updates_state: ListState::default(),
+            unused: Vec::new(),
+            unused_loading: false,
+            unused_error: None,
+            unused_state: ListState::default(),
         }
     }
 
@@ -307,6 +381,54 @@ impl TuiApp {
 
     pub fn queue_scroll(&self) -> usize {
         self.queue_scroll
+    }
+
+    pub fn sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    pub fn sidebar_cursor(&self) -> usize {
+        self.sidebar_cursor
+    }
+
+    pub fn active_section(&self) -> &SidebarSection {
+        &self.active_section
+    }
+
+    pub fn active_category(&self) -> Option<&str> {
+        self.active_category.as_deref()
+    }
+
+    pub fn updates(&self) -> &[PendingUpdate] {
+        &self.updates
+    }
+
+    pub fn updates_loading(&self) -> bool {
+        self.updates_loading
+    }
+
+    pub fn updates_error(&self) -> Option<&str> {
+        self.updates_error.as_deref()
+    }
+
+    pub fn updates_state_mut(&mut self) -> &mut ListState {
+        &mut self.updates_state
+    }
+
+    pub fn unused(&self) -> &[UnusedRef] {
+        &self.unused
+    }
+
+    pub fn unused_loading(&self) -> bool {
+        self.unused_loading
+    }
+
+    pub fn unused_error(&self) -> Option<&str> {
+        self.unused_error.as_deref()
+    }
+
+    pub fn unused_state_mut(&mut self) -> &mut ListState {
+        &mut self.unused_state
     }
 
     /// Returns the currently executing task or, when idle, the most recently finished task.
@@ -572,11 +694,56 @@ impl TuiApp {
                         }
                     }
                 }
+                if ok {
+                    match self.view {
+                        View::Updates => {
+                            self.updates_loading = true;
+                            self.pending_commands.push(WorkerCommand::CheckUpdates);
+                        }
+                        View::CleanUnused => {
+                            self.unused_loading = true;
+                            self.pending_commands.push(WorkerCommand::CheckUnused);
+                        }
+                        _ => {}
+                    }
+                }
                 self.status_message = summary;
             }
-            WorkerEvent::UpdatesLoaded(_)
-            | WorkerEvent::UnusedLoaded(_)
-            | WorkerEvent::OverridesSaved { .. } => {}
+            WorkerEvent::UpdatesLoaded(res) => {
+                self.updates_loading = false;
+                match res {
+                    Ok(items) => {
+                        self.updates = items;
+                        self.updates_error = None;
+                        self.updates_state
+                            .select((!self.updates.is_empty()).then_some(0));
+                        self.status_message =
+                            format!("Updates checked: {} pending", self.updates.len());
+                    }
+                    Err(err) => {
+                        self.updates_error = Some(err.clone());
+                        self.status_message = format!("Updates check failed: {err}");
+                    }
+                }
+            }
+            WorkerEvent::UnusedLoaded(res) => {
+                self.unused_loading = false;
+                match res {
+                    Ok(items) => {
+                        self.unused = items;
+                        self.unused_error = None;
+                        self.unused_state
+                            .select((!self.unused.is_empty()).then_some(0));
+                        self.status_message =
+                            format!("Unused checked: {} ref(s)", self.unused.len());
+                    }
+                    Err(err) => {
+                        self.unused_error = Some(err.clone());
+                        self.status_message = format!("Unused check failed: {err}");
+                    }
+                }
+            }
+            WorkerEvent::OverridesSaved { .. } => {}
         }
     }
 
@@ -596,11 +763,26 @@ impl TuiApp {
         }
 
         let in_search = matches!(self.view, View::Browse) && self.search_focused;
-        if !in_search && !self.view_menu_open && matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I'))
-        {
-            self.queue_modal_open = true;
-            self.queue_scroll = 0;
-            return None;
+        if !in_search && !self.view_menu_open {
+            if matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I')) {
+                self.queue_modal_open = true;
+                self.queue_scroll = 0;
+                return None;
+            }
+            if matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) {
+                self.sidebar_open = !self.sidebar_open;
+                if self.sidebar_open {
+                    self.sidebar_cursor = SidebarSection::all_sections()
+                        .iter()
+                        .position(|s| s == &self.active_section)
+                        .unwrap_or(0);
+                }
+                return None;
+            }
+        }
+
+        if self.sidebar_open {
+            return self.handle_sidebar_key(key);
         }
 
         match self.view.clone() {
@@ -646,6 +828,8 @@ impl TuiApp {
                 }
                 _ => None,
             },
+            View::Updates => self.handle_updates_key(key),
+            View::CleanUnused => self.handle_clean_unused_key(key),
             View::Browse => {
                 if self.view_menu_open {
                     self.handle_view_menu_key(key);
@@ -656,6 +840,145 @@ impl TuiApp {
                     self.handle_browse_key(key)
                 }
             }
+        }
+    }
+
+    fn handle_sidebar_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
+        let sections = SidebarSection::all_sections();
+        let len = sections.len();
+        match key.code {
+            KeyCode::Esc => {
+                self.sidebar_open = false;
+                None
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if len > 0 {
+                    self.sidebar_cursor = (self.sidebar_cursor + 1) % len;
+                }
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if len > 0 {
+                    self.sidebar_cursor = if self.sidebar_cursor == 0 {
+                        len - 1
+                    } else {
+                        self.sidebar_cursor - 1
+                    };
+                }
+                None
+            }
+            KeyCode::Enter => {
+                let Some(chosen) = sections.get(self.sidebar_cursor).cloned() else {
+                    self.sidebar_open = false;
+                    return None;
+                };
+                self.sidebar_open = false;
+                self.active_section = chosen.clone();
+                match chosen {
+                    SidebarSection::Home => {
+                        self.active_category = None;
+                        self.filter_mode = FilterMode::All;
+                        self.view = View::Browse;
+                        self.refilter();
+                        None
+                    }
+                    SidebarSection::Installed => {
+                        self.active_category = None;
+                        self.filter_mode = FilterMode::Installed;
+                        self.view = View::Browse;
+                        self.refilter();
+                        None
+                    }
+                    SidebarSection::Category(cat) => {
+                        self.active_category = Some(cat);
+                        self.filter_mode = FilterMode::All;
+                        self.view = View::Browse;
+                        self.refilter();
+                        None
+                    }
+                    SidebarSection::Updates => {
+                        self.view = View::Updates;
+                        self.updates_loading = true;
+                        self.updates_error = None;
+                        Some(WorkerCommand::CheckUpdates)
+                    }
+                    SidebarSection::CleanUnused => {
+                        self.view = View::CleanUnused;
+                        self.unused_loading = true;
+                        self.unused_error = None;
+                        Some(WorkerCommand::CheckUnused)
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_updates_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.active_section = SidebarSection::Home;
+                self.view = View::Browse;
+                None
+            }
+            KeyCode::Char('r') => {
+                self.updates_loading = true;
+                self.updates_error = None;
+                Some(WorkerCommand::CheckUpdates)
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                move_list_cursor(&mut self.updates_state, self.updates.len(), 1);
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                move_list_cursor(&mut self.updates_state, self.updates.len(), -1);
+                None
+            }
+            KeyCode::Enter => {
+                if self.updates.is_empty() {
+                    self.status_message = "System is up to date (0 pending updates).".into();
+                } else {
+                    self.confirm_modal = Some(ConfirmModal::UpdateAll {
+                        count: self.updates.len(),
+                    });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_clean_unused_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.active_section = SidebarSection::Home;
+                self.view = View::Browse;
+                None
+            }
+            KeyCode::Char('r') => {
+                self.unused_loading = true;
+                self.unused_error = None;
+                Some(WorkerCommand::CheckUnused)
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                move_list_cursor(&mut self.unused_state, self.unused.len(), 1);
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                move_list_cursor(&mut self.unused_state, self.unused.len(), -1);
+                None
+            }
+            KeyCode::Enter => {
+                if self.unused.is_empty() {
+                    self.status_message = "No unused runtimes or extensions found.".into();
+                } else {
+                    self.confirm_modal = Some(ConfirmModal::CleanUnused {
+                        count: self.unused.len(),
+                    });
+                }
+                None
+            }
+            _ => None,
         }
     }
 
@@ -849,6 +1172,12 @@ impl TuiApp {
                     FilterMode::All => FilterMode::Installed,
                     FilterMode::Installed => FilterMode::All,
                 };
+                if self.active_category.is_none() {
+                    self.active_section = match self.filter_mode {
+                        FilterMode::All => SidebarSection::Home,
+                        FilterMode::Installed => SidebarSection::Installed,
+                    };
+                }
                 self.refilter();
                 None
             }
@@ -948,7 +1277,12 @@ impl TuiApp {
     }
 
     fn refilter(&mut self) {
-        self.filtered_indices = filter_apps(&self.apps, &self.query, self.filter_mode);
+        self.filtered_indices = filter_apps_with_category(
+            &self.apps,
+            &self.query,
+            self.filter_mode,
+            self.active_category.as_deref(),
+        );
         self.grid_scroll_row = 0;
         if self.filtered_indices.is_empty() {
             self.list_state.select(None);
@@ -984,6 +1318,16 @@ impl TuiApp {
             self.grid_scroll_row = sel_row + 1 - rows;
         }
     }
+}
+
+fn move_list_cursor(state: &mut ListState, len: usize, delta: isize) {
+    if len == 0 {
+        state.select(None);
+        return;
+    }
+    let current = state.selected().unwrap_or(0) as isize;
+    let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
+    state.select(Some(next));
 }
 
 #[cfg(test)]
@@ -1503,5 +1847,100 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn global_m_toggles_sidebar_everywhere_and_navigates_sections() {
+        let mut app = TuiApp::new_with_kitty(false);
+        let mut apps = sample_apps();
+        apps[0].categories = vec!["Network".into()];
+        apps[1].categories = vec!["Graphics".into()];
+        apps[2].categories = vec!["Development".into()];
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps,
+            remotes: vec![],
+            warnings: vec![],
+        });
+
+        // Search focused ignores 'm'
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(!app.sidebar_open());
+        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(KeyCode::Enter));
+
+        // Toggle open/close with m/M
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(app.sidebar_open());
+        app.handle_key(key(KeyCode::Char('M')));
+        assert!(!app.sidebar_open());
+
+        // From Detail screen, press M -> select Updates -> CheckUpdates emitted & sidebar closes
+        app.handle_key(key(KeyCode::Enter)); // Detail
+        assert!(matches!(app.view(), View::Detail { .. }));
+        app.handle_key(key(KeyCode::Char('M')));
+        assert!(app.sidebar_open());
+        app.handle_key(key(KeyCode::Char('j'))); // Installed
+        app.handle_key(key(KeyCode::Char('j'))); // Updates
+        let cmd = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(cmd, Some(WorkerCommand::CheckUpdates));
+        assert!(!app.sidebar_open());
+        assert!(matches!(app.view(), View::Updates));
+
+        // Receive updates and confirm Update All
+        app.apply_worker_event(WorkerEvent::UpdatesLoaded(Ok(vec![
+            flatstore_core::model::PendingUpdate {
+                id: "app.zen_browser.zen".into(),
+                name: "Zen".into(),
+                version: "1.25".into(),
+                origin: "flathub".into(),
+                scope: InstallScope::User,
+            },
+        ])));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            app.confirm_modal(),
+            Some(ConfirmModal::UpdateAll { count: 1 })
+        ));
+        let op_cmd = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            op_cmd,
+            Some(WorkerCommand::EnqueueOp {
+                op: LifecycleOp::UpdateAll,
+                ..
+            })
+        ));
+        app.handle_key(key(KeyCode::Esc)); // close queue modal
+
+        // Switch via Sidebar -> Clean Unused
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Char('j'))); // Clean Unused
+        let cmd_unused = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(cmd_unused, Some(WorkerCommand::CheckUnused));
+        assert!(matches!(app.view(), View::CleanUnused));
+        app.apply_worker_event(WorkerEvent::UnusedLoaded(Ok(vec![
+            flatstore_core::model::UnusedRef {
+                ref_id: "org.freedesktop.Platform/24.08".into(),
+                name: "org.freedesktop.Platform".into(),
+                scope: InstallScope::System,
+            },
+        ])));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            app.confirm_modal(),
+            Some(ConfirmModal::CleanUnused { count: 1 })
+        ));
+        app.handle_key(key(KeyCode::Esc));
+
+        // Switch via Sidebar -> Category ("Graphics" = GIMP)
+        app.handle_key(key(KeyCode::Char('m')));
+        // Moves down from CleanUnused(3) -> Categories list: AudioVideo(4), Development(5), Education(6), Game(7), Graphics(8)
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Char('j')));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.view(), View::Browse));
+        let visible: Vec<&str> = app.filtered_apps().map(|a| a.id.as_str()).collect();
+        assert_eq!(visible, vec!["org.gimp.GIMP"]);
     }
 }
