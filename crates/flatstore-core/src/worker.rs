@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
@@ -5,6 +6,10 @@ use crate::appstream::{default_roots, load_appstream_catalog};
 use crate::catalog::merge_catalog;
 use crate::flatpak_cli::{inspect_permissions, list_installed_apps, list_remotes};
 use crate::model::{AppEntry, InstallScope, PermissionReport, RemoteInfo};
+use crate::popularity::{
+    apply_popularity, default_cache_path, fetch_flathub_popularity, is_stale, load_cache,
+    now_unix_secs, save_cache_atomic, FLATHUB_API_BASE,
+};
 use crate::CoreError;
 
 /// Commands sent from a UI frontend to the background worker.
@@ -28,6 +33,7 @@ pub enum WorkerEvent {
         remotes: Vec<RemoteInfo>,
         warnings: Vec<String>,
     },
+    PopularityUpdated(HashMap<String, u64>),
     PermissionsLoaded {
         app_id: String,
         scope: InstallScope,
@@ -48,6 +54,9 @@ pub trait CatalogBackend: Send + 'static {
         scope: InstallScope,
         is_installed: bool,
     ) -> Result<PermissionReport, String>;
+    fn sync_popularity(&self) -> Option<Result<HashMap<String, u64>, String>> {
+        None
+    }
 }
 
 /// Default backend querying local AppStream files and the `flatpak` CLI.
@@ -75,7 +84,12 @@ impl CatalogBackend for SystemBackend {
             }
         };
 
-        let merged = merge_catalog(appstream_apps, installed);
+        let mut merged = merge_catalog(appstream_apps, installed);
+        if let Some(cache_path) = default_cache_path() {
+            if let Some(cache) = load_cache(&cache_path) {
+                apply_popularity(&mut merged, &cache.counts);
+            }
+        }
         Ok((merged, remotes, warnings))
     }
 
@@ -86,6 +100,27 @@ impl CatalogBackend for SystemBackend {
         is_installed: bool,
     ) -> Result<PermissionReport, String> {
         inspect_permissions(app_id, scope, is_installed, None).map_err(|e| e.to_string())
+    }
+
+    fn sync_popularity(&self) -> Option<Result<HashMap<String, u64>, String>> {
+        let cache_path = default_cache_path();
+        if let Some(ref path) = cache_path {
+            if let Some(existing) = load_cache(path) {
+                if !is_stale(&existing, now_unix_secs()) {
+                    return None;
+                }
+            }
+        }
+
+        match fetch_flathub_popularity(FLATHUB_API_BASE) {
+            Ok(cache) => {
+                if let Some(ref path) = cache_path {
+                    let _ = save_cache_atomic(path, &cache);
+                }
+                Some(Ok(cache.counts))
+            }
+            Err(err) => Some(Err(err.to_string())),
+        }
     }
 }
 
@@ -121,6 +156,9 @@ impl WorkerHandle {
                                         remotes,
                                         warnings,
                                     });
+                                    if let Some(Ok(counts)) = backend.sync_popularity() {
+                                        let _ = evt_tx.send(WorkerEvent::PopularityUpdated(counts));
+                                    }
                                 }
                                 Err(err) => {
                                     let _ = evt_tx.send(WorkerEvent::CatalogFailed(err));
@@ -284,6 +322,48 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
 
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_emits_popularity_updated_after_catalog_loaded() {
+        struct SyncingBackend;
+        impl CatalogBackend for SyncingBackend {
+            fn load_catalog(&self) -> CatalogLoadResult {
+                Ok((vec![], vec![], vec![]))
+            }
+            fn inspect_permissions(
+                &self,
+                _app_id: &str,
+                _scope: InstallScope,
+                _is_installed: bool,
+            ) -> Result<PermissionReport, String> {
+                unreachable!()
+            }
+            fn sync_popularity(&self) -> Option<Result<HashMap<String, u64>, String>> {
+                let mut map = HashMap::new();
+                map.insert("org.mozilla.firefox".into(), 180_000);
+                Some(Ok(map))
+            }
+        }
+
+        let handle = WorkerHandle::spawn_with_backend(Box::new(SyncingBackend));
+        handle.send(WorkerCommand::LoadCatalog).unwrap();
+
+        assert!(matches!(
+            handle.receiver().recv_timeout(Duration::from_secs(2)).unwrap(),
+            WorkerEvent::LoadingStarted
+        ));
+        assert!(matches!(
+            handle.receiver().recv_timeout(Duration::from_secs(2)).unwrap(),
+            WorkerEvent::CatalogLoaded { .. }
+        ));
+        match handle.receiver().recv_timeout(Duration::from_secs(2)).unwrap() {
+            WorkerEvent::PopularityUpdated(counts) => {
+                assert_eq!(counts.get("org.mozilla.firefox"), Some(&180_000));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
         handle.shutdown();
     }
 }

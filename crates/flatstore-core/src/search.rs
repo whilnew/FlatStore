@@ -1,6 +1,22 @@
-use crate::model::{AppEntry, FilterMode};
+use crate::model::{AppEntry, FilterMode, InstallScope};
+
+struct RankEntry<'a> {
+    tier: u8,
+    has_downloads: bool,
+    downloads: u64,
+    verified: bool,
+    name_lc: String,
+    id: &'a str,
+    remote: &'a str,
+    scope: InstallScope,
+    idx: usize,
+}
 
 /// Filters and ranks indices into `apps` without cloning `AppEntry` records.
+///
+/// Home (`query` empty) sorts by monthly downloads descending, then verified status descending,
+/// then name ascending. Non-empty queries preserve relevance tiers first and apply the same
+/// downloads/verified/name order within each tier.
 pub fn filter_apps(apps: &[AppEntry], query: &str, mode: FilterMode) -> Vec<usize> {
     let tokens: Vec<String> = query
         .split_whitespace()
@@ -8,7 +24,7 @@ pub fn filter_apps(apps: &[AppEntry], query: &str, mode: FilterMode) -> Vec<usiz
         .filter(|t| !t.is_empty())
         .collect();
 
-    let mut ranked: Vec<(u8, String, &str, usize)> = Vec::new();
+    let mut ranked: Vec<RankEntry<'_>> = Vec::new();
 
     for (idx, app) in apps.iter().enumerate() {
         if mode == FilterMode::Installed && app.installed.is_none() {
@@ -16,8 +32,21 @@ pub fn filter_apps(apps: &[AppEntry], query: &str, mode: FilterMode) -> Vec<usiz
         }
 
         let name_lc = app.name.to_lowercase();
+        let has_downloads = app.monthly_downloads.is_some();
+        let downloads = app.monthly_downloads.unwrap_or(0);
+
         if tokens.is_empty() {
-            ranked.push((0, name_lc, app.id.as_str(), idx));
+            ranked.push(RankEntry {
+                tier: 0,
+                has_downloads,
+                downloads,
+                verified: app.verified,
+                name_lc,
+                id: app.id.as_str(),
+                remote: app.remote.as_str(),
+                scope: app.scope,
+                idx,
+            });
             continue;
         }
 
@@ -43,12 +72,32 @@ pub fn filter_apps(apps: &[AppEntry], query: &str, mode: FilterMode) -> Vec<usiz
         }
 
         if all_match {
-            ranked.push((best_tier, name_lc, app.id.as_str(), idx));
+            ranked.push(RankEntry {
+                tier: best_tier,
+                has_downloads,
+                downloads,
+                verified: app.verified,
+                name_lc,
+                id: app.id.as_str(),
+                remote: app.remote.as_str(),
+                scope: app.scope,
+                idx,
+            });
         }
     }
 
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
-    ranked.into_iter().map(|(_, _, _, idx)| idx).collect()
+    ranked.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| b.has_downloads.cmp(&a.has_downloads))
+            .then_with(|| b.downloads.cmp(&a.downloads))
+            .then_with(|| b.verified.cmp(&a.verified))
+            .then_with(|| a.name_lc.cmp(&b.name_lc))
+            .then_with(|| a.id.cmp(b.id))
+            .then_with(|| a.remote.cmp(b.remote))
+            .then_with(|| a.scope.cmp(&b.scope))
+    });
+    ranked.into_iter().map(|r| r.idx).collect()
 }
 
 #[cfg(test)]
@@ -113,5 +162,37 @@ mod tests {
         // Ranking for "zen": name prefix ("Zenith") < name substring ("My Zen Tool") < id ("app.zen_browser.zen") < summary ("Alpha")
         let ranked = filter_apps(&apps, "zen", FilterMode::All);
         assert_eq!(ranked, vec![3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn filter_apps_sorts_home_and_search_tiers_by_downloads_then_verified() {
+        let mut a = entry("org.alpha.App", "Alpha", "Plain", false);
+        a.monthly_downloads = None;
+        a.verified = false;
+
+        let mut b = entry("org.zebra.App", "Zebra", "Plain", false);
+        b.monthly_downloads = None;
+        b.verified = true;
+
+        let mut c = entry("org.zen.Low", "ZenLow", "Tool", false);
+        c.monthly_downloads = Some(100);
+
+        let mut d = entry("org.zen.High", "ZenHigh", "Tool", false);
+        d.monthly_downloads = Some(5000);
+
+        let mut e = entry("org.sub.Mega", "Super Zen Mega", "Popular", false);
+        e.monthly_downloads = Some(999_999);
+
+        let apps = vec![a, b, c, d, e];
+
+        // Home: downloads DESC -> verified DESC -> name ASC
+        assert_eq!(filter_apps(&apps, "", FilterMode::All), vec![4, 3, 2, 1, 0]);
+
+        // Search "zen": name prefix tier (3, 2) ahead of name substring tier (4),
+        // and within prefix tier, 5000 downloads (3) beats 100 downloads (2)
+        assert_eq!(
+            filter_apps(&apps, "zen", FilterMode::All),
+            vec![3, 2, 4]
+        );
     }
 }
