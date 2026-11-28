@@ -1,18 +1,24 @@
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
 use crate::appstream::{default_roots, load_appstream_catalog};
 use crate::catalog::merge_catalog;
-use crate::flatpak_cli::{inspect_permissions, list_installed_apps, list_remotes};
-use crate::model::{AppEntry, InstallScope, PermissionReport, RemoteInfo};
+use crate::flatpak_cli::{
+    inspect_permissions, list_installed_apps, list_remotes, list_updates, preview_unused,
+    run_lifecycle_op, save_and_inspect_permissions,
+};
+use crate::model::{
+    AppEntry, InstallScope, LifecycleOp, OverrideChange, PendingUpdate, PermissionReport,
+    RemoteInfo, UnusedRef,
+};
 use crate::popularity::{
     apply_popularity, default_cache_path, fetch_flathub_popularity, is_stale, load_cache,
     now_unix_secs, save_cache_atomic, FLATHUB_API_BASE,
 };
 use crate::CoreError;
 
-/// Commands sent from a UI frontend to the background worker.
+/// Commands sent from a UI frontend to the background workers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkerCommand {
     LoadCatalog,
@@ -21,10 +27,22 @@ pub enum WorkerCommand {
         scope: InstallScope,
         is_installed: bool,
     },
+    CheckUpdates,
+    CheckUnused,
+    EnqueueOp {
+        task_id: u64,
+        op: LifecycleOp,
+    },
+    SaveOverrides {
+        app_id: String,
+        scope: InstallScope,
+        is_installed: bool,
+        changes: Vec<OverrideChange>,
+    },
     Shutdown,
 }
 
-/// Events emitted asynchronously by the background worker.
+/// Events emitted asynchronously by the background workers.
 #[derive(Clone, Debug)]
 pub enum WorkerEvent {
     LoadingStarted,
@@ -40,13 +58,33 @@ pub enum WorkerEvent {
         report: Result<PermissionReport, String>,
     },
     CatalogFailed(String),
+    UpdatesLoaded(Result<Vec<PendingUpdate>, String>),
+    UnusedLoaded(Result<Vec<UnusedRef>, String>),
+    OpStarted {
+        task_id: u64,
+    },
+    OpProgress {
+        task_id: u64,
+        line: String,
+        percent: Option<u8>,
+    },
+    OpFinished {
+        task_id: u64,
+        ok: bool,
+        summary: String,
+    },
+    OverridesSaved {
+        app_id: String,
+        scope: InstallScope,
+        result: Result<PermissionReport, String>,
+    },
 }
 
 /// Catalog payload returned by [`CatalogBackend::load_catalog`].
 pub type CatalogLoadResult = Result<(Vec<AppEntry>, Vec<RemoteInfo>, Vec<String>), String>;
 
-/// Abstraction over catalog and permission loading for deterministic testing.
-pub trait CatalogBackend: Send + 'static {
+/// Abstraction over catalog, permission, and lifecycle backends for deterministic testing.
+pub trait CatalogBackend: Send + Sync + 'static {
     fn load_catalog(&self) -> CatalogLoadResult;
     fn inspect_permissions(
         &self,
@@ -56,6 +94,28 @@ pub trait CatalogBackend: Send + 'static {
     ) -> Result<PermissionReport, String>;
     fn sync_popularity(&self) -> Option<Result<HashMap<String, u64>, String>> {
         None
+    }
+    fn list_updates(&self) -> Result<Vec<PendingUpdate>, String> {
+        Ok(Vec::new())
+    }
+    fn preview_unused(&self) -> Result<Vec<UnusedRef>, String> {
+        Ok(Vec::new())
+    }
+    fn save_overrides(
+        &self,
+        _app_id: &str,
+        _scope: InstallScope,
+        _is_installed: bool,
+        _changes: &[OverrideChange],
+    ) -> Result<PermissionReport, String> {
+        Err("save_overrides not implemented for backend".into())
+    }
+    fn run_lifecycle_op(
+        &self,
+        _op: &LifecycleOp,
+        _on_progress: &mut dyn FnMut(&str, Option<u8>),
+    ) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -122,46 +182,85 @@ impl CatalogBackend for SystemBackend {
             Err(err) => Some(Err(err.to_string())),
         }
     }
+
+    fn list_updates(&self) -> Result<Vec<PendingUpdate>, String> {
+        list_updates().map_err(|e| e.to_string())
+    }
+
+    fn preview_unused(&self) -> Result<Vec<UnusedRef>, String> {
+        preview_unused().map_err(|e| e.to_string())
+    }
+
+    fn save_overrides(
+        &self,
+        app_id: &str,
+        scope: InstallScope,
+        is_installed: bool,
+        changes: &[OverrideChange],
+    ) -> Result<PermissionReport, String> {
+        save_and_inspect_permissions(app_id, scope, is_installed, changes, None)
+            .map_err(|e| e.to_string())
+    }
+
+    fn run_lifecycle_op(
+        &self,
+        op: &LifecycleOp,
+        on_progress: &mut dyn FnMut(&str, Option<u8>),
+    ) -> Result<(), String> {
+        run_lifecycle_op(op, on_progress).map_err(|e| e.to_string())
+    }
 }
 
-/// Handle owning the background worker thread and its non-blocking channels.
+enum OpsCommand {
+    Run { task_id: u64, op: LifecycleOp },
+    Shutdown,
+}
+
+/// Handle owning the fast query thread (`flatstore-worker`) and sequential ops thread (`flatstore-ops`).
 pub struct WorkerHandle {
-    tx: mpsc::Sender<WorkerCommand>,
+    query_tx: mpsc::Sender<WorkerCommand>,
+    ops_tx: mpsc::Sender<OpsCommand>,
     rx: mpsc::Receiver<WorkerEvent>,
-    join: Option<JoinHandle<()>>,
+    query_join: Option<JoinHandle<()>>,
+    ops_join: Option<JoinHandle<()>>,
 }
 
 impl WorkerHandle {
-    /// Spawns the worker with the default system Flatpak/AppStream backend.
+    /// Spawns the workers with the default system Flatpak/AppStream backend.
     pub fn spawn() -> Self {
         Self::spawn_with_backend(Box::new(SystemBackend))
     }
 
-    /// Spawns the worker with a custom [`CatalogBackend`].
+    /// Spawns the workers with a custom [`CatalogBackend`].
     pub fn spawn_with_backend(backend: Box<dyn CatalogBackend>) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
+        let backend: Arc<dyn CatalogBackend> = Arc::from(backend);
+        let (query_tx, query_rx) = mpsc::channel::<WorkerCommand>();
+        let (ops_tx, ops_rx) = mpsc::channel::<OpsCommand>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
 
-        let join = thread::Builder::new()
+        let query_backend = Arc::clone(&backend);
+        let query_evt_tx = evt_tx.clone();
+        let query_join = thread::Builder::new()
             .name("flatstore-worker".into())
             .spawn(move || {
-                while let Ok(cmd) = cmd_rx.recv() {
+                while let Ok(cmd) = query_rx.recv() {
                     match cmd {
                         WorkerCommand::LoadCatalog => {
-                            let _ = evt_tx.send(WorkerEvent::LoadingStarted);
-                            match backend.load_catalog() {
+                            let _ = query_evt_tx.send(WorkerEvent::LoadingStarted);
+                            match query_backend.load_catalog() {
                                 Ok((apps, remotes, warnings)) => {
-                                    let _ = evt_tx.send(WorkerEvent::CatalogLoaded {
+                                    let _ = query_evt_tx.send(WorkerEvent::CatalogLoaded {
                                         apps,
                                         remotes,
                                         warnings,
                                     });
-                                    if let Some(Ok(counts)) = backend.sync_popularity() {
-                                        let _ = evt_tx.send(WorkerEvent::PopularityUpdated(counts));
+                                    if let Some(Ok(counts)) = query_backend.sync_popularity() {
+                                        let _ = query_evt_tx
+                                            .send(WorkerEvent::PopularityUpdated(counts));
                                     }
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::CatalogFailed(err));
+                                    let _ = query_evt_tx.send(WorkerEvent::CatalogFailed(err));
                                 }
                             }
                         }
@@ -171,31 +270,114 @@ impl WorkerHandle {
                             is_installed,
                         } => {
                             let report =
-                                backend.inspect_permissions(&app_id, scope, is_installed);
-                            let _ = evt_tx.send(WorkerEvent::PermissionsLoaded {
+                                query_backend.inspect_permissions(&app_id, scope, is_installed);
+                            let _ = query_evt_tx.send(WorkerEvent::PermissionsLoaded {
                                 app_id,
                                 scope,
                                 report,
                             });
                         }
+                        WorkerCommand::CheckUpdates => {
+                            let res = query_backend.list_updates();
+                            let _ = query_evt_tx.send(WorkerEvent::UpdatesLoaded(res));
+                        }
+                        WorkerCommand::CheckUnused => {
+                            let res = query_backend.preview_unused();
+                            let _ = query_evt_tx.send(WorkerEvent::UnusedLoaded(res));
+                        }
+                        WorkerCommand::SaveOverrides {
+                            app_id,
+                            scope,
+                            is_installed,
+                            changes,
+                        } => {
+                            let result = query_backend.save_overrides(
+                                &app_id,
+                                scope,
+                                is_installed,
+                                &changes,
+                            );
+                            let _ = query_evt_tx.send(WorkerEvent::OverridesSaved {
+                                app_id,
+                                scope,
+                                result,
+                            });
+                        }
+                        WorkerCommand::EnqueueOp { .. } => {}
                         WorkerCommand::Shutdown => break,
                     }
                 }
             })
             .expect("failed to spawn flatstore-worker thread");
 
+        let ops_backend = backend;
+        let ops_evt_tx = evt_tx;
+        let ops_query_tx = query_tx.clone();
+        let ops_join = thread::Builder::new()
+            .name("flatstore-ops".into())
+            .spawn(move || {
+                while let Ok(cmd) = ops_rx.recv() {
+                    match cmd {
+                        OpsCommand::Shutdown => break,
+                        OpsCommand::Run { task_id, op } => {
+                            let _ = ops_evt_tx.send(WorkerEvent::OpStarted { task_id });
+                            let mut emit_progress = |line: &str, percent: Option<u8>| {
+                                let _ = ops_evt_tx.send(WorkerEvent::OpProgress {
+                                    task_id,
+                                    line: line.to_string(),
+                                    percent,
+                                });
+                            };
+                            let label = op.short_label();
+                            match ops_backend.run_lifecycle_op(&op, &mut emit_progress) {
+                                Ok(()) => {
+                                    let _ = ops_evt_tx.send(WorkerEvent::OpFinished {
+                                        task_id,
+                                        ok: true,
+                                        summary: format!("{label} completed"),
+                                    });
+                                    let _ = ops_query_tx.send(WorkerCommand::LoadCatalog);
+                                }
+                                Err(err) => {
+                                    let _ = ops_evt_tx.send(WorkerEvent::OpFinished {
+                                        task_id,
+                                        ok: false,
+                                        summary: format!("{label} failed: {err}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn flatstore-ops thread");
+
         Self {
-            tx: cmd_tx,
+            query_tx,
+            ops_tx,
             rx: evt_rx,
-            join: Some(join),
+            query_join: Some(query_join),
+            ops_join: Some(ops_join),
         }
     }
 
-    /// Sends a command to the background worker.
+    /// Sends a command to the appropriate background worker thread.
     pub fn send(&self, cmd: WorkerCommand) -> Result<(), CoreError> {
-        self.tx
-            .send(cmd)
-            .map_err(|e| CoreError::CommandFailed(format!("worker channel closed: {e}")))
+        match cmd {
+            WorkerCommand::EnqueueOp { task_id, op } => self
+                .ops_tx
+                .send(OpsCommand::Run { task_id, op })
+                .map_err(|e| CoreError::CommandFailed(format!("ops channel closed: {e}"))),
+            WorkerCommand::Shutdown => {
+                let _ = self.ops_tx.send(OpsCommand::Shutdown);
+                let _ = self.query_tx.send(WorkerCommand::Shutdown);
+                Ok(())
+            }
+            other => self
+                .query_tx
+                .send(other)
+                .map_err(|e| CoreError::CommandFailed(format!("worker channel closed: {e}"))),
+        }
     }
 
     /// Returns the non-blocking receiver of worker events.
@@ -203,21 +385,26 @@ impl WorkerHandle {
         &self.rx
     }
 
-    /// Requests worker shutdown and waits for the thread to exit.
-    pub fn shutdown(mut self) {
-        let _ = self.tx.send(WorkerCommand::Shutdown);
-        if let Some(join) = self.join.take() {
+    fn stop_threads(&mut self) {
+        let _ = self.ops_tx.send(OpsCommand::Shutdown);
+        let _ = self.query_tx.send(WorkerCommand::Shutdown);
+        if let Some(join) = self.ops_join.take() {
             let _ = join.join();
         }
+        if let Some(join) = self.query_join.take() {
+            let _ = join.join();
+        }
+    }
+
+    /// Requests both worker threads to shut down and waits for them to exit.
+    pub fn shutdown(mut self) {
+        self.stop_threads();
     }
 }
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
-        let _ = self.tx.send(WorkerCommand::Shutdown);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.stop_threads();
     }
 }
 
@@ -225,7 +412,8 @@ impl Drop for WorkerHandle {
 mod tests {
     use super::*;
     use crate::model::{
-        AppEntry, InstallScope, InstalledApp, PermissionReport, PermissionSection, RemoteInfo,
+        AppEntry, InstallScope, InstalledApp, LifecycleOp, OverrideChange, PendingUpdate,
+        PermissionReport, PermissionSection, RemoteInfo, UnusedRef,
     };
     use std::time::Duration;
 
@@ -363,6 +551,231 @@ mod tests {
                 assert_eq!(counts.get("org.mozilla.firefox"), Some(&180_000));
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_runs_queries_without_blocking_on_active_lifecycle_op() {
+        use std::sync::{Arc, Mutex};
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(release_rx);
+        let ran_ops: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ran_ops_clone = Arc::clone(&ran_ops);
+
+        struct BlockingOpsBackend {
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<mpsc::Receiver<()>>,
+            ran_ops: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl CatalogBackend for BlockingOpsBackend {
+            fn load_catalog(&self) -> CatalogLoadResult {
+                Ok((vec![], vec![], vec![]))
+            }
+            fn inspect_permissions(
+                &self,
+                app_id: &str,
+                scope: InstallScope,
+                _is_installed: bool,
+            ) -> Result<PermissionReport, String> {
+                Ok(PermissionReport {
+                    sections: vec![PermissionSection {
+                        name: "Context".into(),
+                        entries: vec![format!("app={app_id},scope={}", scope.short_label())],
+                    }],
+                    override_path: None,
+                    override_raw: None,
+                })
+            }
+            fn run_lifecycle_op(
+                &self,
+                op: &LifecycleOp,
+                on_progress: &mut dyn FnMut(&str, Option<u8>),
+            ) -> Result<(), String> {
+                self.ran_ops.lock().unwrap().push(op.short_label());
+                on_progress("Downloading 50%", Some(50));
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    let _ = self.release_rx.lock().unwrap().recv();
+                }
+                on_progress("Complete 100%", Some(100));
+                Ok(())
+            }
+        }
+
+        let handle = WorkerHandle::spawn_with_backend(Box::new(BlockingOpsBackend {
+            entered_tx,
+            release_rx,
+            ran_ops: ran_ops_clone,
+        }));
+
+        handle
+            .send(WorkerCommand::EnqueueOp {
+                task_id: 1,
+                op: LifecycleOp::Install {
+                    app_id: "org.example.One".into(),
+                    remote: "flathub".into(),
+                    scope: InstallScope::System,
+                },
+            })
+            .unwrap();
+        handle
+            .send(WorkerCommand::EnqueueOp {
+                task_id: 2,
+                op: LifecycleOp::UpdateAll,
+            })
+            .unwrap();
+
+        // Wait until op 1 is actively blocked inside flatstore-ops
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Fast query thread must immediately respond even while op 1 is blocked!
+        handle
+            .send(WorkerCommand::LoadPermissions {
+                app_id: "org.example.Fast".into(),
+                scope: InstallScope::User,
+                is_installed: true,
+            })
+            .unwrap();
+
+        let mut saw_fast_perms = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(WorkerEvent::PermissionsLoaded { app_id, .. }) =
+                handle.receiver().recv_timeout(Duration::from_millis(200))
+            {
+                assert_eq!(app_id, "org.example.Fast");
+                saw_fast_perms = true;
+                break;
+            }
+        }
+        assert!(
+            saw_fast_perms,
+            "LoadPermissions should complete while ops thread is blocked"
+        );
+
+        // Release op 1 and wait for op 2 + catalog refresh
+        release_tx.send(()).unwrap();
+        let mut finished_ids = Vec::new();
+        let mut catalog_refreshes = 0usize;
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline2 && finished_ids.len() < 2 {
+            if let Ok(evt) = handle.receiver().recv_timeout(Duration::from_millis(200)) {
+                match evt {
+                    WorkerEvent::OpFinished { task_id, ok, .. } => {
+                        assert!(ok);
+                        finished_ids.push(task_id);
+                    }
+                    WorkerEvent::CatalogLoaded { .. } => catalog_refreshes += 1,
+                    _ => {}
+                }
+            }
+        }
+        // Drain one trailing refresh event
+        while let Ok(evt) = handle.receiver().recv_timeout(Duration::from_millis(100)) {
+            if matches!(evt, WorkerEvent::CatalogLoaded { .. }) {
+                catalog_refreshes += 1;
+            }
+        }
+
+        assert_eq!(finished_ids, vec![1, 2]);
+        assert_eq!(
+            *ran_ops.lock().unwrap(),
+            vec!["Install (sys)".to_string(), "Update All".to_string()]
+        );
+        assert!(catalog_refreshes >= 1);
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_handles_updates_unused_and_overrides_commands() {
+        struct MetaBackend;
+        impl CatalogBackend for MetaBackend {
+            fn load_catalog(&self) -> CatalogLoadResult {
+                Ok((vec![], vec![], vec![]))
+            }
+            fn inspect_permissions(
+                &self,
+                _app_id: &str,
+                _scope: InstallScope,
+                _is_installed: bool,
+            ) -> Result<PermissionReport, String> {
+                unreachable!()
+            }
+            fn list_updates(&self) -> Result<Vec<PendingUpdate>, String> {
+                Ok(vec![PendingUpdate {
+                    id: "org.example.App".into(),
+                    name: "App".into(),
+                    version: "2.0".into(),
+                    origin: "flathub".into(),
+                    scope: InstallScope::System,
+                }])
+            }
+            fn preview_unused(&self) -> Result<Vec<UnusedRef>, String> {
+                Ok(vec![UnusedRef {
+                    ref_id: "org.example.Platform/23.08".into(),
+                    name: "org.example.Platform".into(),
+                    scope: InstallScope::System,
+                }])
+            }
+            fn save_overrides(
+                &self,
+                _app_id: &str,
+                _scope: InstallScope,
+                _is_installed: bool,
+                _changes: &[OverrideChange],
+            ) -> Result<PermissionReport, String> {
+                Ok(PermissionReport {
+                    sections: vec![],
+                    override_path: None,
+                    override_raw: Some("[Context]\nshared=!network;\n".into()),
+                })
+            }
+        }
+
+        let handle = WorkerHandle::spawn_with_backend(Box::new(MetaBackend));
+        handle.send(WorkerCommand::CheckUpdates).unwrap();
+        handle.send(WorkerCommand::CheckUnused).unwrap();
+        handle
+            .send(WorkerCommand::SaveOverrides {
+                app_id: "org.example.App".into(),
+                scope: InstallScope::System,
+                is_installed: true,
+                changes: vec![OverrideChange {
+                    key: "network",
+                    state: crate::model::OverrideState::Deny,
+                }],
+            })
+            .unwrap();
+
+        match handle.receiver().recv_timeout(Duration::from_secs(2)).unwrap() {
+            WorkerEvent::UpdatesLoaded(Ok(items)) => assert_eq!(items.len(), 1),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match handle.receiver().recv_timeout(Duration::from_secs(2)).unwrap() {
+            WorkerEvent::UnusedLoaded(Ok(items)) => assert_eq!(items.len(), 1),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match handle.receiver().recv_timeout(Duration::from_secs(2)).unwrap() {
+            WorkerEvent::OverridesSaved {
+                app_id,
+                scope,
+                result: Ok(report),
+            } => {
+                assert_eq!(app_id, "org.example.App");
+                assert_eq!(scope, InstallScope::System);
+                assert!(report
+                    .override_raw
+                    .as_deref()
+                    .unwrap()
+                    .contains("!network"));
+            }
+            other => panic!("unexpected: {other:?}"),
         }
         handle.shutdown();
     }

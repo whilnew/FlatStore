@@ -291,6 +291,12 @@ impl TuiApp {
                 self.loading = false;
                 self.status_message = format!("Load failed: {err}");
             }
+            WorkerEvent::UpdatesLoaded(_)
+            | WorkerEvent::UnusedLoaded(_)
+            | WorkerEvent::OpStarted { .. }
+            | WorkerEvent::OpProgress { .. }
+            | WorkerEvent::OpFinished { .. }
+            | WorkerEvent::OverridesSaved { .. } => {}
         }
     }
 
