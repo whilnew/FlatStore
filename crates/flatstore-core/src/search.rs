@@ -118,6 +118,7 @@ mod tests {
             runtime: None,
             categories: Vec::new(),
             icon_name: None,
+            icons_dir: None,
             remote: "flathub".into(),
             scope: InstallScope::System,
             verified: false,

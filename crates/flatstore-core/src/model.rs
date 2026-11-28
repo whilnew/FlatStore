@@ -67,6 +67,7 @@ pub struct AppEntry {
     pub runtime: Option<String>,
     pub categories: Vec<String>,
     pub icon_name: Option<String>,
+    pub icons_dir: Option<PathBuf>,
     pub remote: String,
     pub scope: InstallScope,
     pub verified: bool,
@@ -106,12 +107,29 @@ impl AppEntry {
             runtime: None,
             categories: Vec::new(),
             icon_name: None,
+            icons_dir: None,
             remote: app.origin.clone(),
             scope: app.scope,
             verified: false,
             monthly_downloads: None,
             installed: Some(app),
         }
+    }
+
+    /// Resolves a local cached PNG icon path (`64x64` preferred, then `128x128`).
+    pub fn resolve_icon_path(&self) -> Option<PathBuf> {
+        let icons_dir = self.icons_dir.as_ref()?;
+        let name = self.icon_name.as_deref()?;
+        if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+            return None;
+        }
+        for subdir in ["64x64", "128x128"] {
+            let candidate = icons_dir.join(subdir).join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
     }
 }
 
@@ -162,5 +180,33 @@ mod tests {
         );
         assert_eq!(entry.scope.short_label(), "user");
         assert_eq!(InstallScope::System.short_label(), "sys");
+    }
+
+    #[test]
+    fn resolve_icon_path_prefers_64_then_128() {
+        let tmp = tempfile::tempdir().unwrap();
+        let icons = tmp.path().join("icons");
+        std::fs::create_dir_all(icons.join("64x64")).unwrap();
+        std::fs::create_dir_all(icons.join("128x128")).unwrap();
+        let p128 = icons.join("128x128/app.test.App.png");
+        std::fs::write(&p128, b"png128").unwrap();
+
+        let mut entry = AppEntry::minimal_installed(InstalledApp {
+            id: "app.test.App".into(),
+            name: "Test".into(),
+            version: "1.0".into(),
+            origin: "flathub".into(),
+            scope: InstallScope::System,
+            arch: "x86_64".into(),
+            branch: "stable".into(),
+        });
+        entry.icon_name = Some("app.test.App.png".into());
+        entry.icons_dir = Some(icons.clone());
+
+        assert_eq!(entry.resolve_icon_path().as_deref(), Some(p128.as_path()));
+
+        let p64 = icons.join("64x64/app.test.App.png");
+        std::fs::write(&p64, b"png64").unwrap();
+        assert_eq!(entry.resolve_icon_path().as_deref(), Some(p64.as_path()));
     }
 }

@@ -124,7 +124,15 @@ pub fn load_appstream_catalog(roots: &[AppStreamRoot], arch: &str) -> (Vec<AppEn
             )
         };
         match parsed {
-            Ok(apps) => all_apps.extend(apps),
+            Ok(mut apps) => {
+                let icons_dir = source.path.parent().map(|p| p.join("icons"));
+                if let Some(dir) = icons_dir {
+                    for app in &mut apps {
+                        app.icons_dir = Some(dir.clone());
+                    }
+                }
+                all_apps.extend(apps);
+            }
             Err(err) => warnings.push(format!("{}: {err}", source.path.display())),
         }
     }
@@ -187,6 +195,7 @@ impl ComponentBuilder {
             runtime: self.runtime.filter(|s| !s.is_empty()),
             categories: self.categories,
             icon_name: self.icon_name.filter(|s| !s.is_empty()),
+            icons_dir: None,
             remote: remote.to_string(),
             scope,
             verified: self.verified,
@@ -742,6 +751,8 @@ mod tests {
         assert_eq!(apps.len(), 2);
         assert!(apps.iter().any(|a| a.id == "org.one.App" && a.remote == "flathub"));
         assert!(apps.iter().any(|a| a.id == "org.two.Cli" && a.remote == "fedora"));
+        let one = apps.iter().find(|a| a.id == "org.one.App").unwrap();
+        assert_eq!(one.icons_dir.as_deref(), Some(flathub_active.join("icons").as_path()));
     }
 
     #[test]
