@@ -1,5 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use flatstore_core::model::{AppEntry, AppKey, FilterMode, PermissionReport};
+use flatstore_core::popularity::apply_popularity;
 use flatstore_core::search::filter_apps;
 use flatstore_core::worker::{WorkerCommand, WorkerEvent};
 use ratatui::widgets::ListState;
@@ -167,6 +168,10 @@ impl TuiApp {
                     remotes.len(),
                     warn_suffix
                 );
+            }
+            WorkerEvent::PopularityUpdated(counts) => {
+                apply_popularity(&mut self.apps, &counts);
+                self.refilter();
             }
             WorkerEvent::PermissionsLoaded {
                 app_id,
@@ -586,5 +591,27 @@ mod tests {
             }
             _ => panic!("expected detail view"),
         }
+    }
+
+    #[test]
+    fn popularity_updated_reorders_browse_list_by_downloads() {
+        let mut app = TuiApp::new();
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: sample_apps(),
+            remotes: vec![],
+            warnings: vec![],
+        });
+        assert_eq!(app.selected_entry().unwrap().id, "org.gimp.GIMP");
+
+        let mut counts = std::collections::HashMap::new();
+        counts.insert("org.quad.Tool".into(), 500_000);
+        counts.insert("app.zen_browser.zen".into(), 50_000);
+        app.apply_worker_event(WorkerEvent::PopularityUpdated(counts));
+
+        let ordered_ids: Vec<&str> = app.filtered_apps().map(|a| a.id.as_str()).collect();
+        assert_eq!(
+            ordered_ids,
+            vec!["org.quad.Tool", "app.zen_browser.zen", "org.gimp.GIMP"]
+        );
     }
 }

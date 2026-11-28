@@ -172,7 +172,19 @@ fn format_list_item(entry: &AppEntry, row_width: usize) -> ListItem<'static> {
             }
         })
         .unwrap_or_default();
-    let right_tag = format!(" {} · {}{}", entry.remote, entry.scope.short_label(), version_part);
+    let dl_part = entry
+        .monthly_downloads
+        .map(|n| format!(" · {}", format_downloads(n)))
+        .unwrap_or_default();
+    let verified_part = if entry.verified { " · Verified" } else { "" };
+    let right_tag = format!(
+        " {} · {}{}{}{}",
+        entry.remote,
+        entry.scope.short_label(),
+        version_part,
+        dl_part,
+        verified_part
+    );
 
     let name_str = entry.name.as_str();
     let prefix_len = 4 + name_str.chars().count() + right_tag.chars().count() + 4;
@@ -254,6 +266,15 @@ fn render_detail(
 
     let mut body_lines: Vec<Line<'_>> = Vec::new();
     push_meta_line(&mut body_lines, "Developer", entry.developer.as_deref());
+    push_meta_line(
+        &mut body_lines,
+        "Verified",
+        Some(if entry.verified { "Yes" } else { "No" }),
+    );
+    let installs_label = entry
+        .monthly_downloads
+        .map(|n| format!("{}/mo", format_thousands(n)));
+    push_meta_line(&mut body_lines, "Installs", installs_label.as_deref());
     push_meta_line(&mut body_lines, "License", entry.license.as_deref());
     push_meta_line(&mut body_lines, "Latest", entry.latest_version.as_deref());
     push_meta_line(&mut body_lines, "Runtime", entry.runtime.as_deref());
@@ -372,6 +393,28 @@ fn push_meta_line<'a>(lines: &mut Vec<Line<'a>>, label: &'static str, value: Opt
     }
 }
 
+fn format_downloads(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M/mo", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k/mo", n as f64 / 1_000.0)
+    } else {
+        format!("{n}/mo")
+    }
+}
+
+fn format_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let collected: String = chars.by_ref().take(max_chars.saturating_sub(1)).collect();
@@ -472,5 +515,47 @@ mod tests {
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let txt = buffer_text(&terminal);
         assert!(txt.contains("corrupt /tmp/bad.xml.gz"), "buffer:\n{txt}");
+    }
+
+    #[test]
+    fn ui_renders_verified_and_monthly_downloads() {
+        assert_eq!(format_downloads(850), "850/mo");
+        assert_eq!(format_downloads(232_238), "232.2k/mo");
+        assert_eq!(format_downloads(1_500_000), "1.5M/mo");
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        let mut app = TuiApp::new();
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: vec![AppEntry {
+                id: "org.vinegarhq.Sober".into(),
+                name: "Sober".into(),
+                summary: "Roblox launcher".into(),
+                description: "Fast launcher".into(),
+                developer: Some("VinegarHQ".into()),
+                license: None,
+                homepage: None,
+                latest_version: Some("1.0".into()),
+                runtime: None,
+                categories: vec![],
+                icon_name: None,
+                remote: "flathub".into(),
+                scope: InstallScope::System,
+                verified: true,
+                monthly_downloads: Some(232_238),
+                installed: None,
+            }],
+            remotes: vec![],
+            warnings: vec![],
+        });
+
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let browse_txt = buffer_text(&terminal);
+        assert!(browse_txt.contains("232.2k/mo"), "browse:\n{browse_txt}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let detail_txt = buffer_text(&terminal);
+        assert!(detail_txt.contains("Verified"), "detail:\n{detail_txt}");
+        assert!(detail_txt.contains("232,238") || detail_txt.contains("232.2k/mo"), "detail:\n{detail_txt}");
     }
 }
