@@ -780,7 +780,8 @@ fn render_detail(
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title(" Application Information "),
         );
     frame.render_widget(body, chunks[2]);
 
@@ -1215,6 +1216,7 @@ mod tests {
         let txt = buffer_text(&terminal);
         assert!(txt.contains('\u{10EEEE}'), "detail buffer:\n{txt}");
         assert!(txt.contains("Install (Enter)"), "detail buffer:\n{txt}");
+        assert!(txt.contains("Application Information"), "detail buffer:\n{txt}");
         let kitty_line = txt.lines().nth(4).unwrap();
         let discord_col = kitty_line.find("Discord").expect("Discord title missing");
         assert!(
