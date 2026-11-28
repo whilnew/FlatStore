@@ -32,7 +32,14 @@ pub fn render_with_placeholders(
     placeholder_ids: Option<&HashMap<PathBuf, u8>>,
 ) -> RenderFrameInfo {
     let area = frame.area();
-    let content_area = if app.sidebar_open() && area.width >= 60 {
+    let overlay_open = app.queue_modal_open()
+        || app.confirm_modal().is_some()
+        || app.overrides_modal().is_some()
+        || app.view_menu_open();
+    let bg_placeholders = if overlay_open { None } else { placeholder_ids };
+
+    let narrow_sidebar_drawer = app.sidebar_open() && area.width < 60;
+    let content_area = if app.sidebar_open() && !narrow_sidebar_drawer {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(26), Constraint::Min(30)])
@@ -44,7 +51,7 @@ pub fn render_with_placeholders(
     };
 
     let mut frame_info = match app.view().clone() {
-        View::Browse => render_browse(frame, content_area, app, placeholder_ids),
+        View::Browse => render_browse(frame, content_area, app, bg_placeholders),
         View::Detail {
             key,
             scroll,
@@ -57,11 +64,11 @@ pub fn render_with_placeholders(
                     &entry,
                     scroll,
                     &permissions,
-                    app.kitty_supported(),
-                    placeholder_ids,
+                    app.kitty_supported() && !overlay_open,
+                    bg_placeholders,
                 )
             } else {
-                render_browse(frame, content_area, app, placeholder_ids)
+                render_browse(frame, content_area, app, bg_placeholders)
             }
         }
         View::Updates => {
@@ -73,6 +80,16 @@ pub fn render_with_placeholders(
             RenderFrameInfo::default()
         }
     };
+
+    if narrow_sidebar_drawer {
+        let drawer_w = 24u16.min(area.width.saturating_sub(2));
+        let drawer_rect = Rect::new(area.x, area.y, drawer_w, area.height);
+        frame.render_widget(Clear, drawer_rect);
+        render_sidebar(frame, drawer_rect, app);
+        if drawer_w > 0 {
+            frame_info.icon_placements.retain(|p| p.area.x >= drawer_rect.x + drawer_rect.width);
+        }
+    }
 
     if app.queue_modal_open() {
         frame_info.should_render_icons = false;
@@ -219,7 +236,11 @@ fn render_browse(
             }
             ViewMode::IconGrid => {
                 frame.render_widget(list_block, outer[1]);
-                if !app.view_menu_open() {
+                let modal_active = app.view_menu_open()
+                    || app.queue_modal_open()
+                    || app.confirm_modal().is_some()
+                    || app.overrides_modal().is_some();
+                if !modal_active {
                     frame_info.should_render_icons = true;
                 }
                 render_grid(frame, inner, app, true, placeholder_ids, &mut frame_info);
@@ -290,6 +311,7 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let sections = SidebarSection::all_sections();
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(sections.len() + 3);
     let mut categories_header_added = false;
+    let mut cursor_line_idx = 0u16;
 
     for (idx, sec) in sections.iter().enumerate() {
         if matches!(sec, SidebarSection::Category(_)) && !categories_header_added {
@@ -301,6 +323,10 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::BOLD),
             )));
+        }
+
+        if idx == app.sidebar_cursor() {
+            cursor_line_idx = lines.len() as u16;
         }
 
         let is_cursor = idx == app.sidebar_cursor();
@@ -340,7 +366,9 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         Style::default().fg(Color::DarkGray),
     )));
 
-    let sidebar_widget = Paragraph::new(lines);
+    let visible_h = inner.height.max(1);
+    let scroll_y = cursor_line_idx.saturating_sub(visible_h.saturating_sub(2));
+    let sidebar_widget = Paragraph::new(lines).scroll((scroll_y, 0));
     frame.render_widget(sidebar_widget, inner);
 }
 
@@ -2347,5 +2375,59 @@ mod tests {
         assert!(txt.contains("Downloads"), "modal:\n{txt}");
         assert!(txt.contains("[Allow]"), "modal:\n{txt}");
         assert!(txt.contains("[Default]"), "modal:\n{txt}");
+    }
+
+    #[test]
+    fn ui_tmux_modal_suppresses_background_unicode_placeholders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let icons = tmp.path().join("icons");
+        std::fs::create_dir_all(icons.join("64x64")).unwrap();
+        let png = icons.join("64x64/org.gimp.GIMP.png");
+        std::fs::write(&png, b"fake").unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+        let mut app = TuiApp::new_with_kitty(true);
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: vec![AppEntry {
+                id: "org.gimp.GIMP".into(),
+                name: "GIMP".into(),
+                summary: "Image Editor".into(),
+                description: String::new(),
+                developer: None,
+                license: None,
+                homepage: None,
+                latest_version: Some("3.0".into()),
+                runtime: None,
+                categories: vec![],
+                icon_name: Some("org.gimp.GIMP.png".into()),
+                icons_dir: Some(icons),
+                remote: "flathub".into(),
+                scope: InstallScope::System,
+                verified: true,
+                monthly_downloads: Some(100),
+                installed: None,
+            }],
+            remotes: vec![],
+            warnings: vec![],
+        });
+        let mut ids = HashMap::new();
+        ids.insert(png, 11u8);
+
+        // Open ConfirmModal over IconGrid -> ZERO U+10EEEE placeholders may leak around modal
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let mut info = RenderFrameInfo::default();
+        terminal
+            .draw(|f| {
+                info = render_with_placeholders(f, &mut app, Some(&ids));
+            })
+            .unwrap();
+        assert!(!info.should_render_icons);
+        assert!(info.icon_placements.is_empty());
+        let txt = buffer_text(&terminal);
+        assert!(
+            !txt.contains('\u{10EEEE}'),
+            "background placeholders must be suppressed under ConfirmModal:\n{txt}"
+        );
     }
 }

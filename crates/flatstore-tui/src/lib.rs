@@ -16,8 +16,8 @@ use crate::terminal::{install_panic_hook, TerminalGuard};
 /// Launches the interactive Terminal UI (`ratatui` + `crossterm`).
 pub fn run() -> anyhow::Result<()> {
     install_panic_hook();
-    let mut guard = TerminalGuard::new()?;
     let worker = WorkerHandle::spawn();
+    let mut guard = TerminalGuard::new()?;
     worker.send(WorkerCommand::LoadCatalog)?;
 
     let kitty_supported = detect_kitty();
@@ -71,6 +71,7 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let _ = kitty_renderer.sync(&mut io::stdout(), false, &[]);
+    drop(guard);
     worker.shutdown();
     Ok(())
 }

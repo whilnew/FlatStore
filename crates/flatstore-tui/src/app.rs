@@ -91,6 +91,7 @@ pub struct OverridesModal {
     pub switches: Vec<OverrideSwitch>,
     pub selected: usize,
     pub saving: bool,
+    pub pending_saves: usize,
     pub error: Option<String>,
 }
 
@@ -663,6 +664,7 @@ impl TuiApp {
                     item.status = TaskStatus::Running;
                     item.status_line = "Starting...".into();
                 }
+                self.clamp_queue_scroll();
             }
             WorkerEvent::OpProgress {
                 task_id,
@@ -681,7 +683,7 @@ impl TuiApp {
                 ok,
                 summary,
             } => {
-                let mut finished_target: Option<(String, Option<(String, InstallScope)>)> = None;
+                let mut finished_app_id: Option<String> = None;
                 if let Some(item) = self.tasks.iter_mut().find(|t| t.task_id == task_id) {
                     item.status = if ok {
                         TaskStatus::Succeeded
@@ -692,26 +694,12 @@ impl TuiApp {
                     if ok {
                         item.percent = Some(100);
                         if let Some(app_id) = item.op.target_app_id() {
-                            let new_target = match &item.op {
-                                LifecycleOp::Install { remote, scope, .. } => {
-                                    Some((remote.clone(), *scope))
-                                }
-                                _ => None,
-                            };
-                            finished_target = Some((app_id.to_string(), new_target));
+                            finished_app_id = Some(app_id.to_string());
                         }
                     }
                 }
-                if let Some((app_id, maybe_scope)) = finished_target {
-                    self.detail_needs_perm_refresh = Some(app_id.clone());
-                    if let View::Detail { key, .. } = &mut self.view {
-                        if key.id == app_id {
-                            if let Some((remote, scope)) = maybe_scope {
-                                key.remote = remote;
-                                key.scope = scope;
-                            }
-                        }
-                    }
+                if let Some(app_id) = finished_app_id {
+                    self.detail_needs_perm_refresh = Some(app_id);
                 }
                 if ok {
                     match self.view {
@@ -726,6 +714,7 @@ impl TuiApp {
                         _ => {}
                     }
                 }
+                self.clamp_queue_scroll();
                 self.status_message = summary;
             }
             WorkerEvent::UpdatesLoaded(res) => {
@@ -779,11 +768,14 @@ impl TuiApp {
                         }
                         if let Some(modal) = &mut self.overrides_modal {
                             if modal.key.id == app_id && modal.key.scope == scope {
-                                modal.switches = build_override_switches(
-                                    &report.sections,
-                                    report.override_raw.as_deref(),
-                                );
-                                modal.saving = false;
+                                modal.pending_saves = modal.pending_saves.saturating_sub(1);
+                                if modal.pending_saves == 0 {
+                                    modal.switches = build_override_switches(
+                                        &report.sections,
+                                        report.override_raw.as_deref(),
+                                    );
+                                    modal.saving = false;
+                                }
                                 modal.error = None;
                             }
                         }
@@ -793,7 +785,8 @@ impl TuiApp {
                     Err(err) => {
                         if let Some(modal) = &mut self.overrides_modal {
                             if modal.key.id == app_id && modal.key.scope == scope {
-                                modal.saving = false;
+                                modal.pending_saves = modal.pending_saves.saturating_sub(1);
+                                modal.saving = modal.pending_saves > 0;
                                 modal.error = Some(err.clone());
                             }
                         }
@@ -983,11 +976,23 @@ impl TuiApp {
         }
     }
 
+    fn reset_to_home(&mut self) {
+        self.active_section = SidebarSection::Home;
+        self.active_category = None;
+        self.filter_mode = FilterMode::All;
+        self.view = View::Browse;
+        self.refilter();
+    }
+
+    fn clamp_queue_scroll(&mut self) {
+        let len = self.queued_tasks().len();
+        self.queue_scroll = self.queue_scroll.min(len.saturating_sub(1));
+    }
+
     fn handle_updates_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.active_section = SidebarSection::Home;
-                self.view = View::Browse;
+                self.reset_to_home();
                 None
             }
             KeyCode::Char('r') => {
@@ -1004,7 +1009,9 @@ impl TuiApp {
                 None
             }
             KeyCode::Enter => {
-                if self.updates.is_empty() {
+                if self.updates_loading {
+                    self.status_message = "Wait for update check to finish...".into();
+                } else if self.updates.is_empty() {
                     self.status_message = "System is up to date (0 pending updates).".into();
                 } else {
                     self.confirm_modal = Some(ConfirmModal::UpdateAll {
@@ -1020,8 +1027,7 @@ impl TuiApp {
     fn handle_clean_unused_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.active_section = SidebarSection::Home;
-                self.view = View::Browse;
+                self.reset_to_home();
                 None
             }
             KeyCode::Char('r') => {
@@ -1038,7 +1044,9 @@ impl TuiApp {
                 None
             }
             KeyCode::Enter => {
-                if self.unused.is_empty() {
+                if self.unused_loading {
+                    self.status_message = "Wait for unused scan to finish...".into();
+                } else if self.unused.is_empty() {
                     self.status_message = "No unused runtimes or extensions found.".into();
                 } else {
                     self.confirm_modal = Some(ConfirmModal::CleanUnused {
@@ -1067,6 +1075,7 @@ impl TuiApp {
             switches,
             selected: 0,
             saving: false,
+            pending_saves: 0,
             error: None,
         });
     }
@@ -1114,6 +1123,7 @@ impl TuiApp {
                     state: sw.state,
                 };
                 modal.saving = true;
+                modal.pending_saves += 1;
                 modal.error = None;
                 let cmd = WorkerCommand::SaveOverrides {
                     app_id: modal.key.id.clone(),
@@ -2166,5 +2176,90 @@ mod tests {
         // Esc closes cleanly
         app.handle_key(key(KeyCode::Esc));
         assert!(app.overrides_modal().is_none());
+    }
+
+    #[test]
+    fn esc_from_updates_resets_category_and_filter_to_home() {
+        let mut app = TuiApp::new_with_kitty(false);
+        let mut apps = sample_apps();
+        apps[0].categories = vec!["Network".into()];
+        apps[1].categories = vec!["Graphics".into()];
+        apps[2].categories = vec!["Development".into()];
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps,
+            remotes: vec![],
+            warnings: vec![],
+        });
+
+        // Pick Category Graphics -> 1 app visible
+        app.handle_key(key(KeyCode::Char('m')));
+        for _ in 0..8 {
+            app.handle_key(key(KeyCode::Char('j')));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.filtered_count(), 1);
+
+        // Move to Updates, then press Esc -> returns to Home with all 3 apps!
+        app.handle_key(key(KeyCode::Char('m')));
+        // Wrap or go up back to Updates (index 2)
+        for _ in 0..6 {
+            app.handle_key(key(KeyCode::Char('k')));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.view(), View::Updates));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(matches!(app.view(), View::Browse));
+        assert_eq!(app.active_section(), &SidebarSection::Home);
+        assert_eq!(app.active_category(), None);
+        assert_eq!(app.filtered_count(), 3);
+    }
+
+    #[test]
+    fn rapid_override_toggles_keep_latest_state_across_stale_reply() {
+        let mut app = TuiApp::new_with_kitty(false);
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: sample_apps(),
+            remotes: vec![],
+            warnings: vec![],
+        });
+        app.handle_key(key(KeyCode::Enter));
+        app.apply_worker_event(WorkerEvent::PermissionsLoaded {
+            app_id: "org.gimp.GIMP".into(),
+            scope: InstallScope::System,
+            report: Ok(PermissionReport {
+                sections: vec![],
+                override_path: None,
+                override_raw: None,
+            }),
+        });
+        app.handle_key(key(KeyCode::Char('o')));
+        app.handle_key(key(KeyCode::Char(' '))); // #1 -> Allow (pending_saves = 1)
+        app.handle_key(key(KeyCode::Char(' '))); // #2 -> Deny (pending_saves = 2)
+
+        // Reply #1 arrives while #2 is still in flight -> must NOT reset to Allow
+        app.apply_worker_event(WorkerEvent::OverridesSaved {
+            app_id: "org.gimp.GIMP".into(),
+            scope: InstallScope::System,
+            result: Ok(PermissionReport {
+                sections: vec![],
+                override_path: None,
+                override_raw: Some("[Context]\nshared=network;\n".into()),
+            }),
+        });
+        let modal = app.overrides_modal().unwrap();
+        assert!(modal.saving);
+        assert_eq!(modal.switches[0].state, flatstore_core::model::OverrideState::Deny);
+
+        // Reply #2 settles -> saving clears cleanly
+        app.apply_worker_event(WorkerEvent::OverridesSaved {
+            app_id: "org.gimp.GIMP".into(),
+            scope: InstallScope::System,
+            result: Ok(PermissionReport {
+                sections: vec![],
+                override_path: None,
+                override_raw: Some("[Context]\nshared=!network;\n".into()),
+            }),
+        });
+        assert!(!app.overrides_modal().unwrap().saving);
     }
 }

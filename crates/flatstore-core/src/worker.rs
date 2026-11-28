@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
@@ -221,6 +222,7 @@ pub struct WorkerHandle {
     query_tx: mpsc::Sender<WorkerCommand>,
     ops_tx: mpsc::Sender<OpsCommand>,
     rx: mpsc::Receiver<WorkerEvent>,
+    shutdown_flag: Arc<AtomicBool>,
     query_join: Option<JoinHandle<()>>,
     ops_join: Option<JoinHandle<()>>,
 }
@@ -313,10 +315,15 @@ impl WorkerHandle {
         let ops_backend = backend;
         let ops_evt_tx = evt_tx;
         let ops_query_tx = query_tx.clone();
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let ops_shutdown = Arc::clone(&shutdown_flag);
         let ops_join = thread::Builder::new()
             .name("flatstore-ops".into())
             .spawn(move || {
                 while let Ok(cmd) = ops_rx.recv() {
+                    if ops_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
                     match cmd {
                         OpsCommand::Shutdown => break,
                         OpsCommand::Run { task_id, op } => {
@@ -336,7 +343,9 @@ impl WorkerHandle {
                                         ok: true,
                                         summary: format!("{label} completed"),
                                     });
-                                    let _ = ops_query_tx.send(WorkerCommand::LoadCatalog);
+                                    if !ops_shutdown.load(Ordering::Acquire) {
+                                        let _ = ops_query_tx.send(WorkerCommand::LoadCatalog);
+                                    }
                                 }
                                 Err(err) => {
                                     let _ = ops_evt_tx.send(WorkerEvent::OpFinished {
@@ -356,6 +365,7 @@ impl WorkerHandle {
             query_tx,
             ops_tx,
             rx: evt_rx,
+            shutdown_flag,
             query_join: Some(query_join),
             ops_join: Some(ops_join),
         }
@@ -386,6 +396,7 @@ impl WorkerHandle {
     }
 
     fn stop_threads(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         let _ = self.ops_tx.send(OpsCommand::Shutdown);
         let _ = self.query_tx.send(WorkerCommand::Shutdown);
         if let Some(join) = self.ops_join.take() {

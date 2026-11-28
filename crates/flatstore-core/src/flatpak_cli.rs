@@ -116,6 +116,9 @@ pub fn default_overrides_dir() -> Option<PathBuf> {
 
 /// Reads a per-app Flatpak override file in read-only mode if it exists.
 pub fn read_override_file(overrides_dir: &Path, app_id: &str) -> (Option<PathBuf>, Option<String>) {
+    if validate_app_id(app_id).is_err() {
+        return (None, None);
+    }
     let path = overrides_dir.join(app_id);
     if !path.is_file() {
         return (None, None);
@@ -309,7 +312,19 @@ pub fn preview_unused() -> Result<Vec<UnusedRef>, CoreError> {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        all.extend(parse_unused_preview(&combined, scope));
+        let parsed = parse_unused_preview(&combined, scope);
+        if parsed.is_empty()
+            && !output.status.success()
+            && !combined.contains("Nothing unused to uninstall")
+        {
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(CoreError::CommandFailed(if err_msg.is_empty() {
+                format!("flatpak uninstall --unused failed with {}", output.status)
+            } else {
+                err_msg
+            }));
+        }
+        all.extend(parsed);
     }
     Ok(all)
 }
@@ -337,8 +352,11 @@ pub fn lifecycle_args(op: &LifecycleOp) -> Result<Vec<String>, CoreError> {
             scope,
         } => {
             validate_app_id(app_id)?;
-            if remote.trim().is_empty() {
-                return Err(CoreError::InvalidInput("empty remote name".into()));
+            let remote_trimmed = remote.trim();
+            if remote_trimmed.is_empty() || remote_trimmed.starts_with('-') {
+                return Err(CoreError::InvalidInput(format!(
+                    "invalid remote name: {remote:?}"
+                )));
             }
             Ok(vec![
                 "install".into(),
@@ -380,22 +398,26 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
     thread::spawn(move || {
         let mut buf = [0u8; 512];
         let mut line = Vec::<u8>::new();
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            for &b in &buf[..n] {
-                if b == b'\r' || b == b'\n' {
-                    if !line.is_empty() {
-                        let text = String::from_utf8_lossy(&line).trim().to_string();
-                        if !text.is_empty() {
-                            let _ = tx.send(text);
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        if b == b'\r' || b == b'\n' {
+                            if !line.is_empty() {
+                                let text = String::from_utf8_lossy(&line).trim().to_string();
+                                if !text.is_empty() {
+                                    let _ = tx.send(text);
+                                }
+                                line.clear();
+                            }
+                        } else {
+                            line.push(b);
                         }
-                        line.clear();
                     }
-                } else {
-                    line.push(b);
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
         if !line.is_empty() {

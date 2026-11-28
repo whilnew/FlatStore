@@ -163,6 +163,7 @@ fn eval_context_token(sections: &[PermissionSection], ini_key: &str, token: &str
 /// Validates a Flatpak application ID before using it as an override filename.
 pub fn validate_app_id(app_id: &str) -> Result<(), CoreError> {
     if app_id.is_empty()
+        || app_id.starts_with('-')
         || app_id == "."
         || app_id == ".."
         || app_id.contains("..")
