@@ -1,13 +1,21 @@
 use flatstore_core::model::{AppEntry, FilterMode};
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{PermissionState, TuiApp, View};
+use crate::app::{PermissionState, TuiApp, View, ViewMode};
+use crate::kitty::IconPlacement;
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
+/// Metadata produced during frame rendering for post-draw Kitty icon placement.
+#[derive(Clone, Debug, Default)]
+pub struct RenderFrameInfo {
+    pub should_render_icons: bool,
+    pub icon_placements: Vec<IconPlacement>,
+}
+
+pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) -> RenderFrameInfo {
     let area = frame.area();
     match app.view().clone() {
         View::Browse => render_browse(frame, area, app),
@@ -18,14 +26,16 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
         } => {
             if let Some(entry) = app.find_by_key(&key).cloned() {
                 render_detail(frame, area, &entry, scroll, &permissions);
+                RenderFrameInfo::default()
             } else {
-                render_browse(frame, area, app);
+                render_browse(frame, area, app)
             }
         }
     }
 }
 
-fn render_browse(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
+fn render_browse(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) -> RenderFrameInfo {
+    let mut frame_info = RenderFrameInfo::default();
     let footer_height = if app.warnings().is_empty() { 2 } else { 3 };
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -93,7 +103,11 @@ fn render_browse(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
     let list_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(format!(" Flat Store ({}) ", app.filtered_count()));
+        .title(format!(
+            " Flat Store — {} ({}) ",
+            app.view_mode().label(),
+            app.filtered_count()
+        ));
 
     let inner = list_block.inner(outer[1]);
     app.set_page_size(inner.height as usize);
@@ -109,22 +123,37 @@ fn render_browse(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
             .block(list_block);
         frame.render_widget(empty, outer[1]);
     } else {
-        let row_width = inner.width.saturating_sub(2) as usize;
-        let items: Vec<ListItem<'_>> = app
-            .filtered_apps()
-            .map(|entry| format_list_item(entry, row_width))
-            .collect();
+        match app.view_mode() {
+            ViewMode::List => {
+                let row_width = inner.width.saturating_sub(2) as usize;
+                let items: Vec<ListItem<'_>> = app
+                    .filtered_apps()
+                    .map(|entry| format_list_item(entry, row_width))
+                    .collect();
 
-        let list = List::new(items)
-            .block(list_block)
-            .highlight_style(
-                Style::default()
-                    .bg(Color::DarkGray)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("> ");
-        frame.render_stateful_widget(list, outer[1], app.list_state_mut());
+                let list = List::new(items)
+                    .block(list_block)
+                    .highlight_style(
+                        Style::default()
+                            .bg(Color::DarkGray)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol("> ");
+                frame.render_stateful_widget(list, outer[1], app.list_state_mut());
+            }
+            ViewMode::CardGrid => {
+                frame.render_widget(list_block, outer[1]);
+                render_grid(frame, inner, app, false, &mut frame_info);
+            }
+            ViewMode::IconGrid => {
+                frame.render_widget(list_block, outer[1]);
+                if !app.view_menu_open() {
+                    frame_info.should_render_icons = true;
+                }
+                render_grid(frame, inner, app, true, &mut frame_info);
+            }
+        }
     }
 
     let mut footer_lines = vec![Line::from(Span::styled(
@@ -143,12 +172,237 @@ fn render_browse(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
             Style::default().fg(Color::Yellow),
         )));
     }
+    let nav_hint = if app.view_mode() == ViewMode::List {
+        "j/k: Move"
+    } else {
+        "h/j/k/l: Grid"
+    };
     footer_lines.push(Line::from(Span::styled(
-        "/: Search  Esc: Clear  Tab: Filter  j/k: Move  Enter: Details  r: Refresh  q: Quit",
+        format!("/: Search  v: View  Tab: Filter  {nav_hint}  Enter: Details  r: Refresh  q: Quit"),
         Style::default().fg(Color::DarkGray),
     )));
     let footer = Paragraph::new(footer_lines);
     frame.render_widget(footer, outer[2]);
+
+    if app.view_menu_open() {
+        frame_info.should_render_icons = false;
+        frame_info.icon_placements.clear();
+        render_view_menu(frame, area, app);
+    }
+
+    frame_info
+}
+
+fn render_grid(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    app: &mut TuiApp,
+    is_icon_grid: bool,
+    frame_info: &mut RenderFrameInfo,
+) {
+    let target_w: u16 = if is_icon_grid { 22 } else { 24 };
+    let tile_h: u16 = if is_icon_grid { 7 } else { 5 };
+    let cols = (inner.width / target_w).max(1) as usize;
+    let rows = (inner.height / tile_h).max(1) as usize;
+    app.set_grid_dims(cols, rows);
+
+    let tile_w = (inner.width / cols as u16).max(1);
+    let scroll_row = app.grid_scroll_row();
+    let selected_idx = app.selected_index();
+    let start_idx = scroll_row * cols;
+    let max_visible = rows * cols;
+    let visible: Vec<(usize, AppEntry)> = app
+        .filtered_apps()
+        .enumerate()
+        .skip(start_idx)
+        .take(max_visible)
+        .map(|(i, e)| (i, e.clone()))
+        .collect();
+
+    for (pos, (abs_idx, entry)) in visible.into_iter().enumerate() {
+        let r = (pos / cols) as u16;
+        let c = (pos % cols) as u16;
+        let tile_rect = Rect::new(
+            inner.x + c * tile_w,
+            inner.y + r * tile_h,
+            tile_w,
+            tile_h.min(inner.height.saturating_sub(r * tile_h)),
+        );
+        if tile_rect.height < 4 || tile_rect.width < 8 {
+            continue;
+        }
+
+        let is_selected = selected_idx == Some(abs_idx);
+        let border_style = if is_selected {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if entry.installed.is_some() {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style);
+        let tile_inner = block.inner(tile_rect);
+        frame.render_widget(block, tile_rect);
+
+        if is_icon_grid {
+            render_icon_tile_body(frame, tile_inner, &entry, is_selected, frame_info);
+        } else {
+            render_card_tile_body(frame, tile_inner, &entry, is_selected);
+        }
+    }
+}
+
+fn render_icon_tile_body(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    entry: &AppEntry,
+    is_selected: bool,
+    frame_info: &mut RenderFrameInfo,
+) {
+    let icon_rows = 3u16.min(area.height.saturating_sub(2)).max(1);
+    let icon_cols = 6u16.min(area.width).max(1);
+    let icon_x = area.x + area.width.saturating_sub(icon_cols) / 2;
+    let icon_rect = Rect::new(icon_x, area.y, icon_cols, icon_rows);
+
+    let icon_path = if frame_info.should_render_icons {
+        entry.resolve_icon_path()
+    } else {
+        None
+    };
+    if icon_path.is_none() {
+        let placeholder = Paragraph::new("[no icon]")
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(Color::DarkGray));
+        frame.render_widget(
+            placeholder,
+            Rect::new(area.x, area.y + icon_rows / 2, area.width, 1),
+        );
+    }
+    if frame_info.should_render_icons {
+        frame_info.icon_placements.push(IconPlacement {
+            path: icon_path,
+            area: icon_rect,
+        });
+    }
+
+    let text_y = area.y + icon_rows;
+    if text_y >= area.y + area.height {
+        return;
+    }
+    let text_area = Rect::new(area.x, text_y, area.width, area.y + area.height - text_y);
+    let mark = if entry.installed.is_some() { "✓ " } else { "" };
+    let name_max = area.width.saturating_sub(mark.chars().count() as u16) as usize;
+    let title = format!("{mark}{}", truncate_chars(&entry.name, name_max.max(1)));
+    let title_style = if is_selected {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::BOLD)
+    };
+
+    let meta = tile_meta_line(entry, area.width as usize);
+    let widget = Paragraph::new(vec![
+        Line::from(Span::styled(title, title_style)),
+        Line::from(Span::styled(meta, Style::default().fg(Color::DarkGray))),
+    ])
+    .alignment(Alignment::Center);
+    frame.render_widget(widget, text_area);
+}
+
+fn render_card_tile_body(frame: &mut Frame<'_>, area: Rect, entry: &AppEntry, is_selected: bool) {
+    let mark = if entry.installed.is_some() { "[✓] " } else { "" };
+    let name_max = area.width.saturating_sub(mark.chars().count() as u16) as usize;
+    let title_style = if is_selected {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::BOLD)
+    };
+    let summary = if entry.summary.is_empty() {
+        entry.id.as_str()
+    } else {
+        entry.summary.as_str()
+    };
+    let meta = tile_meta_line(entry, area.width as usize);
+    let widget = Paragraph::new(vec![
+        Line::from(vec![
+            Span::styled(mark, Style::default().fg(Color::Green)),
+            Span::styled(truncate_chars(&entry.name, name_max.max(1)), title_style),
+        ]),
+        Line::from(Span::styled(
+            truncate_chars(summary, area.width as usize),
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(Span::styled(meta, Style::default().fg(Color::DarkGray))),
+    ]);
+    frame.render_widget(widget, area);
+}
+
+fn tile_meta_line(entry: &AppEntry, max_width: usize) -> String {
+    let dl = entry.monthly_downloads.map(format_downloads);
+    let mut parts = Vec::new();
+    if let Some(d) = dl {
+        parts.push(d);
+    } else {
+        parts.push(format!("{}·{}", entry.remote, entry.scope.short_label()));
+    }
+    if entry.verified {
+        parts.push("Verified".to_string());
+    }
+    truncate_chars(&parts.join(" · "), max_width.max(1))
+}
+
+fn render_view_menu(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let modes = app.available_view_modes();
+    let popup_w = 56u16.min(area.width.saturating_sub(4));
+    let popup_h = (modes.len() as u16 + 4).min(area.height.saturating_sub(2));
+    let popup_x = area.x + area.width.saturating_sub(popup_w) / 2;
+    let popup_y = area.y + area.height.saturating_sub(popup_h) / 2;
+    let popup_rect = Rect::new(popup_x, popup_y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup_rect);
+    let lines: Vec<Line<'_>> = modes
+        .iter()
+        .enumerate()
+        .map(|(idx, mode)| {
+            let active_dot = if *mode == app.view_mode() { "●" } else { " " };
+            let cursor = if idx == app.view_menu_selected() {
+                ">"
+            } else {
+                " "
+            };
+            let style = if idx == app.view_menu_selected() {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![
+                Span::styled(format!("{cursor} {active_dot} "), style),
+                Span::styled(mode.label(), style),
+                Span::styled(
+                    format!(" — {}", mode.description()),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+        })
+        .collect();
+
+    let modal = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(" Display Mode (j/k, Enter, Esc) "),
+    );
+    frame.render_widget(modal, popup_rect);
 }
 
 fn format_list_item(entry: &AppEntry, row_width: usize) -> ListItem<'static> {
@@ -453,7 +707,10 @@ mod tests {
         let mut app = TuiApp::new();
         app.apply_worker_event(WorkerEvent::LoadingStarted);
 
-        terminal.draw(|f| render(f, &mut app)).unwrap();
+        terminal.draw(|f| {
+            render(f, &mut app);
+        })
+        .unwrap();
         let loading_txt = buffer_text(&terminal);
         assert!(loading_txt.contains("Flat Store"));
         assert!(loading_txt.contains("Loading"));
@@ -490,14 +747,20 @@ mod tests {
             warnings: vec![],
         });
 
-        terminal.draw(|f| render(f, &mut app)).unwrap();
+        terminal.draw(|f| {
+            render(f, &mut app);
+        })
+        .unwrap();
         let browse_txt = buffer_text(&terminal);
         assert!(browse_txt.contains("Zen Browser"));
         assert!(browse_txt.contains("flathub"));
         assert!(browse_txt.contains("user"));
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        terminal.draw(|f| render(f, &mut app)).unwrap();
+        terminal.draw(|f| {
+            render(f, &mut app);
+        })
+        .unwrap();
         let detail_txt = buffer_text(&terminal);
         assert!(detail_txt.contains("app.zen_browser.zen"));
         assert!(detail_txt.contains("Full description"));
@@ -513,7 +776,10 @@ mod tests {
             warnings: vec!["corrupt /tmp/bad.xml.gz".into()],
         });
 
-        terminal.draw(|f| render(f, &mut app)).unwrap();
+        terminal.draw(|f| {
+            render(f, &mut app);
+        })
+        .unwrap();
         let txt = buffer_text(&terminal);
         assert!(txt.contains("corrupt /tmp/bad.xml.gz"), "buffer:\n{txt}");
     }
@@ -550,14 +816,122 @@ mod tests {
             warnings: vec![],
         });
 
-        terminal.draw(|f| render(f, &mut app)).unwrap();
+        terminal.draw(|f| {
+            render(f, &mut app);
+        })
+        .unwrap();
         let browse_txt = buffer_text(&terminal);
         assert!(browse_txt.contains("232.2k/mo"), "browse:\n{browse_txt}");
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        terminal.draw(|f| render(f, &mut app)).unwrap();
+        terminal.draw(|f| {
+            render(f, &mut app);
+        })
+        .unwrap();
         let detail_txt = buffer_text(&terminal);
         assert!(detail_txt.contains("Verified"), "detail:\n{detail_txt}");
         assert!(detail_txt.contains("232,238") || detail_txt.contains("232.2k/mo"), "detail:\n{detail_txt}");
+    }
+
+    #[test]
+    fn ui_renders_card_grid_and_icon_grid_with_placements() {
+        let tmp = tempfile::tempdir().unwrap();
+        let icons_dir = tmp.path().join("icons");
+        std::fs::create_dir_all(icons_dir.join("64x64")).unwrap();
+        let sober_png = icons_dir.join("64x64/org.vinegarhq.Sober.png");
+        std::fs::write(&sober_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        let mut app = TuiApp::new_with_kitty(true);
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: vec![
+                AppEntry {
+                    id: "org.vinegarhq.Sober".into(),
+                    name: "Sober".into(),
+                    summary: "Play Roblox".into(),
+                    description: String::new(),
+                    developer: None,
+                    license: None,
+                    homepage: None,
+                    latest_version: Some("1.8".into()),
+                    runtime: None,
+                    categories: vec![],
+                    icon_name: Some("org.vinegarhq.Sober.png".into()),
+                    icons_dir: Some(icons_dir),
+                    remote: "flathub".into(),
+                    scope: InstallScope::System,
+                    verified: true,
+                    monthly_downloads: Some(232_238),
+                    installed: None,
+                },
+                AppEntry {
+                    id: "org.mozilla.firefox".into(),
+                    name: "Firefox".into(),
+                    summary: "Web browser".into(),
+                    description: String::new(),
+                    developer: None,
+                    license: None,
+                    homepage: None,
+                    latest_version: Some("161".into()),
+                    runtime: None,
+                    categories: vec![],
+                    icon_name: None,
+                    icons_dir: None,
+                    remote: "flathub".into(),
+                    scope: InstallScope::System,
+                    verified: false,
+                    monthly_downloads: Some(214_000),
+                    installed: None,
+                },
+            ],
+            remotes: vec![],
+            warnings: vec![],
+        });
+
+        let mut info = RenderFrameInfo::default();
+        terminal.draw(|f| info = render(f, &mut app)).unwrap();
+        let icon_txt = buffer_text(&terminal);
+        assert!(info.should_render_icons);
+        assert_eq!(info.icon_placements.len(), 2);
+        assert_eq!(info.icon_placements[0].path.as_deref(), Some(sober_png.as_path()));
+        assert!(info.icon_placements[1].path.is_none());
+        assert!(icon_txt.contains("Sober"), "icon_txt:\n{icon_txt}");
+        assert!(icon_txt.contains("Firefox"), "icon_txt:\n{icon_txt}");
+        assert!(icon_txt.contains("[no icon]"), "icon_txt:\n{icon_txt}");
+
+        // Switch to CardGrid
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        terminal.draw(|f| info = render(f, &mut app)).unwrap();
+        let card_txt = buffer_text(&terminal);
+        assert!(!info.should_render_icons);
+        assert!(info.icon_placements.is_empty());
+        assert!(card_txt.contains("Sober"));
+        assert!(card_txt.contains("Firefox"));
+    }
+
+    #[test]
+    fn ui_view_menu_hides_icon_grid_when_not_kitty() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+
+        let mut non_kitty = TuiApp::new_with_kitty(false);
+        non_kitty.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        terminal.draw(|f| {
+            let _ = render(f, &mut non_kitty);
+        }).unwrap();
+        let txt_plain = buffer_text(&terminal);
+        assert!(txt_plain.contains("Display Mode"));
+        assert!(txt_plain.contains("List"));
+        assert!(txt_plain.contains("Card Grid"));
+        assert!(!txt_plain.contains("Icon Grid"));
+
+        let mut kitty = TuiApp::new_with_kitty(true);
+        kitty.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let mut info = RenderFrameInfo::default();
+        terminal.draw(|f| info = render(f, &mut kitty)).unwrap();
+        let txt_kitty = buffer_text(&terminal);
+        assert!(txt_kitty.contains("Icon Grid (Kitty)"));
+        assert!(!info.should_render_icons);
     }
 }

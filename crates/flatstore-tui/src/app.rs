@@ -175,10 +175,6 @@ impl TuiApp {
         self.view_mode
     }
 
-    pub fn kitty_supported(&self) -> bool {
-        self.kitty_supported
-    }
-
     pub fn available_view_modes(&self) -> Vec<ViewMode> {
         if self.kitty_supported {
             vec![ViewMode::IconGrid, ViewMode::CardGrid, ViewMode::List]
@@ -197,10 +193,6 @@ impl TuiApp {
 
     pub fn selected_index(&self) -> Option<usize> {
         self.list_state.selected()
-    }
-
-    pub fn grid_dims(&self) -> (usize, usize) {
-        (self.grid_cols, self.grid_rows)
     }
 
     pub fn grid_scroll_row(&self) -> usize {

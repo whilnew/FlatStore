@@ -3,12 +3,14 @@ mod kitty;
 mod terminal;
 mod ui;
 
+use std::io;
 use std::time::Duration;
 
 use crossterm::event::{self, Event};
 use flatstore_core::worker::{WorkerCommand, WorkerHandle};
 
 use crate::app::TuiApp;
+use crate::kitty::{detect_kitty, KittyRenderer};
 use crate::terminal::{install_panic_hook, TerminalGuard};
 
 /// Launches the interactive Terminal UI (`ratatui` + `crossterm`).
@@ -18,7 +20,9 @@ pub fn run() -> anyhow::Result<()> {
     let worker = WorkerHandle::spawn();
     worker.send(WorkerCommand::LoadCatalog)?;
 
-    let mut app = TuiApp::new();
+    let kitty_supported = detect_kitty();
+    let mut app = TuiApp::new_with_kitty(kitty_supported);
+    let mut kitty_renderer = KittyRenderer::new(kitty_supported);
     let mut dirty = true;
 
     while !app.should_quit() {
@@ -28,7 +32,15 @@ pub fn run() -> anyhow::Result<()> {
         }
 
         if dirty {
-            guard.terminal_mut().draw(|frame| ui::render(frame, &mut app))?;
+            let mut frame_info = ui::RenderFrameInfo::default();
+            guard
+                .terminal_mut()
+                .draw(|frame| frame_info = ui::render(frame, &mut app))?;
+            kitty_renderer.sync(
+                &mut io::stdout(),
+                frame_info.should_render_icons,
+                &frame_info.icon_placements,
+            )?;
             dirty = false;
         }
 
@@ -48,6 +60,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
 
+    let _ = kitty_renderer.sync(&mut io::stdout(), false, &[]);
     worker.shutdown();
     Ok(())
 }
