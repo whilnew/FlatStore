@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use flatstore_core::model::{
-    AppEntry, AppKey, FilterMode, InstallScope, LifecycleOp, PendingUpdate, PermissionReport,
-    RemoteInfo, UnusedRef,
+    AppEntry, AppKey, FilterMode, InstallScope, LifecycleOp, OverrideChange, OverrideSwitch,
+    PendingUpdate, PermissionReport, RemoteInfo, UnusedRef,
 };
+use flatstore_core::overrides::build_override_switches;
 use flatstore_core::popularity::apply_popularity;
 use flatstore_core::search::filter_apps_with_category;
 use flatstore_core::worker::{WorkerCommand, WorkerEvent};
@@ -79,6 +80,18 @@ pub struct TaskQueueItem {
     pub percent: Option<u8>,
     pub status_line: String,
     pub status: TaskStatus,
+}
+
+/// Interactive 3-state Flatpak permission override editor modal (`o` on Detail).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverridesModal {
+    pub key: AppKey,
+    pub app_name: String,
+    pub is_installed: bool,
+    pub switches: Vec<OverrideSwitch>,
+    pub selected: usize,
+    pub saving: bool,
+    pub error: Option<String>,
 }
 
 /// Confirmation dialog shown before dispatching mutating Flatpak commands.
@@ -181,6 +194,7 @@ pub struct TuiApp {
     queue_modal_open: bool,
     queue_scroll: usize,
     confirm_modal: Option<ConfirmModal>,
+    overrides_modal: Option<OverridesModal>,
     pending_commands: Vec<WorkerCommand>,
     detail_needs_perm_refresh: Option<String>,
     sidebar_open: bool,
@@ -242,6 +256,7 @@ impl TuiApp {
             queue_modal_open: false,
             queue_scroll: 0,
             confirm_modal: None,
+            overrides_modal: None,
             pending_commands: Vec::new(),
             detail_needs_perm_refresh: None,
             sidebar_open: false,
@@ -373,6 +388,10 @@ impl TuiApp {
 
     pub fn confirm_modal(&self) -> Option<&ConfirmModal> {
         self.confirm_modal.as_ref()
+    }
+
+    pub fn overrides_modal(&self) -> Option<&OverridesModal> {
+        self.overrides_modal.as_ref()
     }
 
     pub fn queue_modal_open(&self) -> bool {
@@ -743,7 +762,45 @@ impl TuiApp {
                     }
                 }
             }
-            WorkerEvent::OverridesSaved { .. } => {}
+            WorkerEvent::OverridesSaved {
+                app_id,
+                scope,
+                result,
+            } => {
+                match result {
+                    Ok(report) => {
+                        if let View::Detail {
+                            key, permissions, ..
+                        } = &mut self.view
+                        {
+                            if key.id == app_id && key.scope == scope {
+                                *permissions = PermissionState::Ready(report.clone());
+                            }
+                        }
+                        if let Some(modal) = &mut self.overrides_modal {
+                            if modal.key.id == app_id && modal.key.scope == scope {
+                                modal.switches = build_override_switches(
+                                    &report.sections,
+                                    report.override_raw.as_deref(),
+                                );
+                                modal.saving = false;
+                                modal.error = None;
+                            }
+                        }
+                        self.status_message =
+                            format!("Saved permission overrides for {app_id}");
+                    }
+                    Err(err) => {
+                        if let Some(modal) = &mut self.overrides_modal {
+                            if modal.key.id == app_id && modal.key.scope == scope {
+                                modal.saving = false;
+                                modal.error = Some(err.clone());
+                            }
+                        }
+                        self.status_message = format!("Save overrides failed: {err}");
+                    }
+                }
+            }
         }
     }
 
@@ -755,6 +812,10 @@ impl TuiApp {
 
         if self.confirm_modal.is_some() {
             return self.handle_confirm_key(key);
+        }
+
+        if self.overrides_modal.is_some() {
+            return self.handle_overrides_key(key);
         }
 
         if self.queue_modal_open {
@@ -786,13 +847,21 @@ impl TuiApp {
         }
 
         match self.view.clone() {
-            View::Detail { key: detail_key, scroll, .. } => match key.code {
+            View::Detail {
+                key: detail_key,
+                scroll,
+                permissions,
+            } => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
                     self.view = View::Browse;
                     None
                 }
                 KeyCode::Enter => {
                     self.open_detail_confirm_modal(&detail_key);
+                    None
+                }
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    self.open_overrides_modal(&detail_key, &permissions);
                     None
                 }
                 KeyCode::Char('j') | KeyCode::Down => {
@@ -979,6 +1048,86 @@ impl TuiApp {
                 None
             }
             _ => None,
+        }
+    }
+
+    fn open_overrides_modal(&mut self, key: &AppKey, permissions: &PermissionState) {
+        let Some(entry) = self.find_by_key(key).cloned() else {
+            return;
+        };
+        let PermissionState::Ready(report) = permissions else {
+            self.status_message = "Permissions are still loading...".into();
+            return;
+        };
+        let switches = build_override_switches(&report.sections, report.override_raw.as_deref());
+        self.overrides_modal = Some(OverridesModal {
+            key: entry.key(),
+            app_name: entry.name,
+            is_installed: entry.installed.is_some(),
+            switches,
+            selected: 0,
+            saving: false,
+            error: None,
+        });
+    }
+
+    fn handle_overrides_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
+        let mut modal = self.overrides_modal.take()?;
+        let len = modal.switches.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('o') | KeyCode::Char('O') => None,
+            KeyCode::Char('j') | KeyCode::Down => {
+                if len > 0 {
+                    modal.selected = (modal.selected + 1) % len;
+                }
+                self.overrides_modal = Some(modal);
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if len > 0 {
+                    modal.selected = if modal.selected == 0 {
+                        len - 1
+                    } else {
+                        modal.selected - 1
+                    };
+                }
+                self.overrides_modal = Some(modal);
+                None
+            }
+            KeyCode::Char(' ')
+            | KeyCode::Enter
+            | KeyCode::Char('l')
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Left => {
+                let Some(sw) = modal.switches.get_mut(modal.selected) else {
+                    self.overrides_modal = Some(modal);
+                    return None;
+                };
+                sw.state = if matches!(key.code, KeyCode::Char('h') | KeyCode::Left) {
+                    sw.state.cycle_prev()
+                } else {
+                    sw.state.cycle_next()
+                };
+                let change = OverrideChange {
+                    key: sw.key,
+                    state: sw.state,
+                };
+                modal.saving = true;
+                modal.error = None;
+                let cmd = WorkerCommand::SaveOverrides {
+                    app_id: modal.key.id.clone(),
+                    scope: modal.key.scope,
+                    is_installed: modal.is_installed,
+                    changes: vec![change],
+                };
+                self.overrides_modal = Some(modal);
+                Some(cmd)
+            }
+            _ => {
+                self.overrides_modal = Some(modal);
+                None
+            }
         }
     }
 
@@ -1942,5 +2091,80 @@ mod tests {
         assert!(matches!(app.view(), View::Browse));
         let visible: Vec<&str> = app.filtered_apps().map(|a| a.id.as_str()).collect();
         assert_eq!(visible, vec!["org.gimp.GIMP"]);
+    }
+
+    #[test]
+    fn o_on_detail_opens_overrides_modal_and_cycles_three_states() {
+        let mut app = TuiApp::new_with_kitty(false);
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: sample_apps(),
+            remotes: vec![],
+            warnings: vec![],
+        });
+        // Open Zen (installed) -> Detail
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Enter));
+        app.apply_worker_event(WorkerEvent::PermissionsLoaded {
+            app_id: "app.zen_browser.zen".into(),
+            scope: InstallScope::User,
+            report: Ok(PermissionReport {
+                sections: vec![PermissionSection {
+                    name: "Context".into(),
+                    entries: vec!["shared=network;".into(), "filesystems=home:ro;".into()],
+                }],
+                override_path: None,
+                override_raw: None,
+            }),
+        });
+
+        app.handle_key(key(KeyCode::Char('o')));
+        let modal = app.overrides_modal().expect("overrides modal open");
+        assert_eq!(modal.switches.len(), 13);
+        assert_eq!(modal.switches[0].key, "network");
+        assert!(modal.switches[0].base_allowed);
+        assert_eq!(modal.switches[0].state, flatstore_core::model::OverrideState::Default);
+
+        // Space cycles Default -> Allow and emits SaveOverrides
+        let cmd1 = app.handle_key(key(KeyCode::Char(' ')));
+        assert!(matches!(
+            cmd1,
+            Some(WorkerCommand::SaveOverrides {
+                scope: InstallScope::User,
+                is_installed: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            app.overrides_modal().unwrap().switches[0].state,
+            flatstore_core::model::OverrideState::Allow
+        );
+
+        // Save completes and reloads report cleanly while preserving cursor
+        app.apply_worker_event(WorkerEvent::OverridesSaved {
+            app_id: "app.zen_browser.zen".into(),
+            scope: InstallScope::User,
+            result: Ok(PermissionReport {
+                sections: vec![PermissionSection {
+                    name: "Context".into(),
+                    entries: vec!["shared=network;".into()],
+                }],
+                override_path: None,
+                override_raw: Some("[Context]\nshared=network;\n".into()),
+            }),
+        });
+        assert!(!app.overrides_modal().unwrap().saving);
+
+        // Next cycle Allow -> Deny
+        let cmd2 = app.handle_key(key(KeyCode::Char('l')));
+        assert!(matches!(cmd2, Some(WorkerCommand::SaveOverrides { .. })));
+        assert_eq!(
+            app.overrides_modal().unwrap().switches[0].state,
+            flatstore_core::model::OverrideState::Deny
+        );
+
+        // Esc closes cleanly
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.overrides_modal().is_none());
     }
 }

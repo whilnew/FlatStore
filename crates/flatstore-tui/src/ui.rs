@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use flatstore_core::model::{AppEntry, FilterMode};
+use flatstore_core::model::{AppEntry, FilterMode, OverrideGroup, OverrideState};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -9,8 +9,8 @@ use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, 
 use ratatui::Frame;
 
 use crate::app::{
-    ConfirmModal, PermissionState, SidebarSection, TaskQueueItem, TaskStatus, TuiApp, View,
-    ViewMode,
+    ConfirmModal, OverridesModal, PermissionState, SidebarSection, TaskQueueItem, TaskStatus,
+    TuiApp, View, ViewMode,
 };
 use crate::kitty::{placeholder_symbol, IconPlacement};
 
@@ -84,6 +84,12 @@ pub fn render_with_placeholders(
         frame_info.should_render_icons = false;
         frame_info.icon_placements.clear();
         render_confirm_modal(frame, area, modal);
+    }
+
+    if let Some(modal) = app.overrides_modal() {
+        frame_info.should_render_icons = false;
+        frame_info.icon_placements.clear();
+        render_overrides_modal(frame, area, modal);
     }
 
     frame_info
@@ -1187,6 +1193,111 @@ fn render_queue_card(
     frame.render_widget(gauge, bar_row);
 }
 
+fn render_overrides_modal(frame: &mut Frame<'_>, area: Rect, modal: &OverridesModal) {
+    let popup = centered_rect(area, 72, 24);
+    frame.render_widget(Clear, popup);
+
+    let title = format!(
+        " Permissions & Overrides — {} ({}) ",
+        modal.app_name,
+        modal.key.scope.short_label()
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(title);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 4 || inner.width < 20 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(2)])
+        .split(inner);
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let mut last_group: Option<OverrideGroup> = None;
+    let mut selected_line_idx = 0u16;
+
+    for (idx, sw) in modal.switches.iter().enumerate() {
+        if last_group != Some(sw.group) {
+            if last_group.is_some() {
+                lines.push(Line::default());
+            }
+            last_group = Some(sw.group);
+            lines.push(Line::from(Span::styled(
+                sw.group.title(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+
+        if idx == modal.selected {
+            selected_line_idx = lines.len() as u16;
+        }
+
+        let is_selected = idx == modal.selected;
+        let cursor = if is_selected { ">" } else { " " };
+        let (state_label, state_color) = match sw.state {
+            OverrideState::Default => ("Default", Color::DarkGray),
+            OverrideState::Allow => ("Allow", Color::Green),
+            OverrideState::Deny => ("Deny", Color::Red),
+        };
+        let row_style = if is_selected {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let base_tag = if sw.base_allowed {
+            "app default: on"
+        } else {
+            "app default: off"
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(format!("{cursor} {:<18} ", sw.label), row_style),
+            Span::styled(
+                format!("[{state_label}]"),
+                Style::default()
+                    .fg(state_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("   ({base_tag})"),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+    }
+
+    let visible_rows = chunks[0].height.max(1);
+    let scroll_y = selected_line_idx.saturating_sub(visible_rows.saturating_sub(2));
+    let body = Paragraph::new(lines).scroll((scroll_y, 0));
+    frame.render_widget(body, chunks[0]);
+
+    let status_line = if let Some(err) = &modal.error {
+        Span::styled(format!("Save error: {err}"), Style::default().fg(Color::Red))
+    } else if modal.saving {
+        Span::styled("Saving override...", Style::default().fg(Color::Yellow))
+    } else {
+        Span::styled(
+            "Saves atomically to ~/.local/share/flatpak/overrides/<AppID>",
+            Style::default().fg(Color::DarkGray),
+        )
+    };
+    let footer = Paragraph::new(vec![
+        Line::from(status_line),
+        Line::from(Span::styled(
+            "j/k: Move   Space/Enter/l/h: Cycle Default/Allow/Deny   o/Esc: Close",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]);
+    frame.render_widget(footer, chunks[1]);
+}
+
 fn format_list_item(entry: &AppEntry, row_width: usize) -> ListItem<'static> {
     let installed_mark = if entry.installed.is_some() {
         Span::styled("[✓] ", Style::default().fg(Color::Green))
@@ -1297,7 +1408,7 @@ fn render_detail(
     let scroll_hints = Paragraph::new(vec![
         Line::default(),
         Line::from(Span::styled(
-            "j/k/PgUp/PgDn: Scroll   g: Top ",
+            "o: Overrides   m: Menu   i: Queue   j/k/PgUp/PgDn: Scroll   g: Top ",
             Style::default().fg(Color::DarkGray),
         )),
     ])
@@ -1450,7 +1561,7 @@ fn render_detail(
 
     body_lines.push(Line::default());
     body_lines.push(Line::from(Span::styled(
-        "Permissions (Read-only in Phase 1)",
+        "Permissions (o: Edit Overrides)",
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
@@ -1573,7 +1684,7 @@ mod tests {
     use super::*;
     use crate::app::TuiApp;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use flatstore_core::model::{AppEntry, InstallScope, InstalledApp};
+    use flatstore_core::model::{AppEntry, InstallScope, InstalledApp, PermissionReport};
     use flatstore_core::worker::WorkerEvent;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -2188,5 +2299,53 @@ mod tests {
         assert!(updates_txt.contains("Updates Available"), "updates:\n{updates_txt}");
         assert!(updates_txt.contains("Update All (Enter)"), "updates:\n{updates_txt}");
         assert!(updates_txt.contains("Discord"), "updates:\n{updates_txt}");
+    }
+
+    #[test]
+    fn ui_renders_overrides_modal_on_detail_screen() {
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        let mut app = TuiApp::new_with_kitty(false);
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: vec![AppEntry {
+                id: "app.zen_browser.zen".into(),
+                name: "Zen".into(),
+                summary: "Browser".into(),
+                description: String::new(),
+                developer: None,
+                license: None,
+                homepage: None,
+                latest_version: Some("1.24".into()),
+                runtime: None,
+                categories: vec![],
+                icon_name: None,
+                icons_dir: None,
+                remote: "flathub".into(),
+                scope: InstallScope::System,
+                verified: true,
+                monthly_downloads: None,
+                installed: None,
+            }],
+            remotes: vec![],
+            warnings: vec![],
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.apply_worker_event(WorkerEvent::PermissionsLoaded {
+            app_id: "app.zen_browser.zen".into(),
+            scope: InstallScope::System,
+            report: Ok(PermissionReport {
+                sections: vec![],
+                override_path: None,
+                override_raw: Some("[Context]\nfilesystems=xdg-download;\n".into()),
+            }),
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+
+        terminal.draw(|f| { let _ = render(f, &mut app); }).unwrap();
+        let txt = buffer_text(&terminal);
+        assert!(txt.contains("Permissions & Overrides"), "modal:\n{txt}");
+        assert!(txt.contains("Network & IPC"), "modal:\n{txt}");
+        assert!(txt.contains("Downloads"), "modal:\n{txt}");
+        assert!(txt.contains("[Allow]"), "modal:\n{txt}");
+        assert!(txt.contains("[Default]"), "modal:\n{txt}");
     }
 }
