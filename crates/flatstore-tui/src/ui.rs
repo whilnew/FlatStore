@@ -566,13 +566,13 @@ fn render_detail(
         if header_inner.width >= 20 && header_inner.height >= 3 {
             let header_cols = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Min(10), Constraint::Length(8)])
+                .constraints([Constraint::Length(8), Constraint::Min(10)])
                 .split(header_inner);
             let icon_rect = Rect::new(
-                header_cols[1].x + 1,
-                header_cols[1].y,
-                6.min(header_cols[1].width),
-                3.min(header_cols[1].height),
+                header_cols[0].x + 1,
+                header_cols[0].y,
+                6.min(header_cols[0].width),
+                3.min(header_cols[0].height),
             );
             frame_info.should_render_icons = true;
             frame_info.icon_placements.push(IconPlacement {
@@ -582,7 +582,7 @@ fn render_detail(
             if let Some(id) = placeholder_ids.and_then(|m| m.get(&path).copied()) {
                 render_placeholder_cells(frame.buffer_mut(), icon_rect, id);
             }
-            header_cols[0]
+            header_cols[1]
         } else {
             header_inner
         }
@@ -1080,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_detail_places_icon_on_right_only_when_kitty_supported() {
+    fn ui_detail_places_icon_on_left_only_when_kitty_supported() {
         let tmp = tempfile::tempdir().unwrap();
         let icons_dir = tmp.path().join("icons");
         std::fs::create_dir_all(icons_dir.join("64x64")).unwrap();
@@ -1118,7 +1118,7 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
 
-        // Non-Kitty: must NOT emit icon placements
+        // Non-Kitty: must NOT emit icon placements and title sits flush left
         let mut non_kitty = make_app(false);
         let mut info_plain = RenderFrameInfo::default();
         terminal
@@ -1126,8 +1126,13 @@ mod tests {
             .unwrap();
         assert!(!info_plain.should_render_icons);
         assert!(info_plain.icon_placements.is_empty());
+        let plain_line = buffer_text(&terminal).lines().nth(1).unwrap().to_string();
+        assert!(
+            plain_line.starts_with("│Discord"),
+            "expected flush-left title on non-Kitty: {plain_line:?}"
+        );
 
-        // Kitty: places 6x3 icon on the right side of header pane
+        // Kitty: places 6x3 icon on the left side of header pane and shifts title right
         let mut kitty = make_app(true);
         let mut id_map = HashMap::new();
         id_map.insert(discord_png.clone(), 5u8);
@@ -1141,10 +1146,16 @@ mod tests {
         assert_eq!(placement.path.as_deref(), Some(discord_png.as_path()));
         assert_eq!(placement.area.width, 6);
         assert_eq!(placement.area.height, 3);
-        assert!(placement.area.x >= 85, "expected right side: {:?}", placement.area);
+        assert!(placement.area.x < 10, "expected left side: {:?}", placement.area);
         assert!(placement.area.y < 5, "expected top header pane: {:?}", placement.area);
 
         let txt = buffer_text(&terminal);
         assert!(txt.contains('\u{10EEEE}'), "detail buffer:\n{txt}");
+        let kitty_line = txt.lines().nth(1).unwrap();
+        let discord_col = kitty_line.find("Discord").expect("Discord title missing");
+        assert!(
+            discord_col > placement.area.x as usize + placement.area.width as usize,
+            "expected Discord shifted right of icon in {kitty_line:?}"
+        );
     }
 }
