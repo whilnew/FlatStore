@@ -532,11 +532,41 @@ fn render_detail(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),
+            Constraint::Length(3),
+            Constraint::Length(9),
             Constraint::Min(6),
-            Constraint::Length(1),
         ])
         .split(area);
+
+    let top_bar = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(23.min(chunks[0].width)),
+            Constraint::Min(0),
+        ])
+        .split(chunks[0]);
+
+    let back_btn = Paragraph::new(Line::from(Span::styled(
+        "Esc/q: Back to list",
+        Style::default().add_modifier(Modifier::BOLD),
+    )))
+    .alignment(Alignment::Center)
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
+    frame.render_widget(back_btn, top_bar[0]);
+
+    let scroll_hints = Paragraph::new(vec![
+        Line::default(),
+        Line::from(Span::styled(
+            "j/k/PgUp/PgDn: Scroll   g: Top ",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ])
+    .alignment(Alignment::Right);
+    frame.render_widget(scroll_hints, top_bar[1]);
 
     let badge = if let Some(inst) = &entry.installed {
         Span::styled(
@@ -553,8 +583,17 @@ fn render_detail(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .title(" Application Details ");
-    let header_inner = header_block.inner(chunks[0]);
-    frame.render_widget(header_block, chunks[0]);
+    let header_inner = header_block.inner(chunks[1]);
+    frame.render_widget(header_block, chunks[1]);
+
+    let header_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(3),
+        ])
+        .split(header_inner);
 
     let icon_path = if kitty_supported {
         entry.resolve_icon_path()
@@ -563,11 +602,11 @@ fn render_detail(
     };
 
     let text_area = if let Some(path) = icon_path {
-        if header_inner.width >= 20 && header_inner.height >= 3 {
+        if header_rows[0].width >= 20 && header_rows[0].height >= 3 {
             let header_cols = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Length(8), Constraint::Min(10)])
-                .split(header_inner);
+                .split(header_rows[0]);
             let icon_rect = Rect::new(
                 header_cols[0].x + 1,
                 header_cols[0].y,
@@ -584,10 +623,10 @@ fn render_detail(
             }
             header_cols[1]
         } else {
-            header_inner
+            header_rows[0]
         }
     } else {
-        header_inner
+        header_rows[0]
     };
 
     let header_text = Paragraph::new(vec![
@@ -613,6 +652,30 @@ fn render_detail(
         )),
     ]);
     frame.render_widget(header_text, text_area);
+
+    let (action_label, action_color) = if entry.installed.is_some() {
+        ("Uninstall (Enter)", Color::Yellow)
+    } else {
+        ("Install (Enter)", Color::Green)
+    };
+    let action_btn_width = (action_label.len() as u16 + 4).min(header_rows[2].width);
+    let action_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(action_btn_width), Constraint::Min(0)])
+        .split(header_rows[2]);
+    let action_btn = Paragraph::new(Line::from(Span::styled(
+        action_label,
+        Style::default()
+            .fg(action_color)
+            .add_modifier(Modifier::BOLD),
+    )))
+    .alignment(Alignment::Center)
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(action_color)),
+    );
+    frame.render_widget(action_btn, action_cols[0]);
 
     let mut body_lines: Vec<Line<'_>> = Vec::new();
     push_meta_line(&mut body_lines, "Developer", entry.developer.as_deref());
@@ -722,13 +785,7 @@ fn render_detail(
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::DarkGray)),
         );
-    frame.render_widget(body, chunks[1]);
-
-    let footer = Paragraph::new(Span::styled(
-        "Esc/q: Back to list   j/k/PgUp/PgDn: Scroll   g: Top",
-        Style::default().fg(Color::DarkGray),
-    ));
-    frame.render_widget(footer, chunks[2]);
+    frame.render_widget(body, chunks[2]);
 
     frame_info
 }
@@ -1126,11 +1183,16 @@ mod tests {
             .unwrap();
         assert!(!info_plain.should_render_icons);
         assert!(info_plain.icon_placements.is_empty());
-        let plain_line = buffer_text(&terminal).lines().nth(1).unwrap().to_string();
+        let plain_buf = buffer_text(&terminal);
+        let plain_top: String = plain_buf.lines().take(3).collect::<Vec<_>>().join("\n");
+        assert!(plain_top.contains("Esc/q: Back to list"), "top bar:\n{plain_top}");
+        assert!(plain_top.contains("j/k/PgUp/PgDn: Scroll"), "top bar:\n{plain_top}");
+        let plain_title_line = plain_buf.lines().nth(4).unwrap().to_string();
         assert!(
-            plain_line.starts_with("│Discord"),
-            "expected flush-left title on non-Kitty: {plain_line:?}"
+            plain_title_line.starts_with("│Discord"),
+            "expected flush-left title on non-Kitty: {plain_title_line:?}"
         );
+        assert!(plain_buf.contains("Install (Enter)"));
 
         // Kitty: places 6x3 icon on the left side of header pane and shifts title right
         let mut kitty = make_app(true);
@@ -1147,11 +1209,16 @@ mod tests {
         assert_eq!(placement.area.width, 6);
         assert_eq!(placement.area.height, 3);
         assert!(placement.area.x < 10, "expected left side: {:?}", placement.area);
-        assert!(placement.area.y < 5, "expected top header pane: {:?}", placement.area);
+        assert!(
+            placement.area.y >= 3 && placement.area.y < 8,
+            "expected below top nav bar inside header pane: {:?}",
+            placement.area
+        );
 
         let txt = buffer_text(&terminal);
         assert!(txt.contains('\u{10EEEE}'), "detail buffer:\n{txt}");
-        let kitty_line = txt.lines().nth(1).unwrap();
+        assert!(txt.contains("Install (Enter)"), "detail buffer:\n{txt}");
+        let kitty_line = txt.lines().nth(4).unwrap();
         let discord_col = kitty_line.find("Discord").expect("Discord title missing");
         assert!(
             discord_col > placement.area.x as usize + placement.area.width as usize,
