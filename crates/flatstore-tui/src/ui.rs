@@ -231,13 +231,18 @@ fn render_grid(
     placeholder_ids: Option<&HashMap<PathBuf, u8>>,
     frame_info: &mut RenderFrameInfo,
 ) {
-    let target_w: u16 = if is_icon_grid { 22 } else { 24 };
-    let tile_h: u16 = if is_icon_grid { 7 } else { 5 };
+    let target_w: u16 = if is_icon_grid { 22 } else { 34 };
+    let tile_h: u16 = if is_icon_grid { 7 } else { 6 };
     let cols = (inner.width / target_w).max(1) as usize;
     let rows = (inner.height / tile_h).max(1) as usize;
     app.set_grid_dims(cols, rows);
 
-    let tile_w = (inner.width / cols as u16).max(1);
+    let row_rects = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(vec![Constraint::Ratio(1, rows as u32); rows])
+        .split(inner);
+    let col_constraints = vec![Constraint::Ratio(1, cols as u32); cols];
+
     let scroll_row = app.grid_scroll_row();
     let selected_idx = app.selected_index();
     let start_idx = scroll_row * cols;
@@ -251,14 +256,13 @@ fn render_grid(
         .collect();
 
     for (pos, (abs_idx, entry)) in visible.into_iter().enumerate() {
-        let r = (pos / cols) as u16;
-        let c = (pos % cols) as u16;
-        let tile_rect = Rect::new(
-            inner.x + c * tile_w,
-            inner.y + r * tile_h,
-            tile_w,
-            tile_h.min(inner.height.saturating_sub(r * tile_h)),
-        );
+        let r = pos / cols;
+        let c = pos % cols;
+        let col_rects = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(col_constraints.clone())
+            .split(row_rects[r]);
+        let tile_rect = col_rects[c];
         if tile_rect.height < 4 || tile_rect.width < 8 {
             continue;
         }
@@ -362,6 +366,15 @@ fn render_icon_tile_body(
 }
 
 fn render_card_tile_body(frame: &mut Frame<'_>, area: Rect, entry: &AppEntry, is_selected: bool) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
     let mark = if entry.installed.is_some() { "[✓] " } else { "" };
     let name_max = area.width.saturating_sub(mark.chars().count() as u16) as usize;
     let title_style = if is_selected {
@@ -371,24 +384,27 @@ fn render_card_tile_body(frame: &mut Frame<'_>, area: Rect, entry: &AppEntry, is
     } else {
         Style::default().add_modifier(Modifier::BOLD)
     };
+    let title = Paragraph::new(Line::from(vec![
+        Span::styled(mark, Style::default().fg(Color::Green)),
+        Span::styled(truncate_chars(&entry.name, name_max.max(1)), title_style),
+    ]));
+    frame.render_widget(title, rows[0]);
+
     let summary = if entry.summary.is_empty() {
         entry.id.as_str()
     } else {
         entry.summary.as_str()
     };
+    let summary_widget = Paragraph::new(Span::styled(
+        summary,
+        Style::default().fg(Color::Gray),
+    ))
+    .wrap(Wrap { trim: true });
+    frame.render_widget(summary_widget, rows[1]);
+
     let meta = tile_meta_line(entry, area.width as usize);
-    let widget = Paragraph::new(vec![
-        Line::from(vec![
-            Span::styled(mark, Style::default().fg(Color::Green)),
-            Span::styled(truncate_chars(&entry.name, name_max.max(1)), title_style),
-        ]),
-        Line::from(Span::styled(
-            truncate_chars(summary, area.width as usize),
-            Style::default().fg(Color::Gray),
-        )),
-        Line::from(Span::styled(meta, Style::default().fg(Color::DarkGray))),
-    ]);
-    frame.render_widget(widget, area);
+    let meta_widget = Paragraph::new(Span::styled(meta, Style::default().fg(Color::DarkGray)));
+    frame.render_widget(meta_widget, rows[2]);
 }
 
 fn tile_meta_line(entry: &AppEntry, max_width: usize) -> String {
@@ -1229,5 +1245,66 @@ mod tests {
         let btn_line = txt.lines().nth(5).unwrap();
         let btn_col = btn_line.find("Install (Enter)").expect("Install button on middle row of header");
         assert!(btn_col > 60, "expected Install button on right side in {btn_line:?}");
+    }
+
+    #[test]
+    fn ui_card_grid_fills_width_and_height_evenly_with_fewer_cols() {
+        let mut terminal = Terminal::new(TestBackend::new(174, 36)).unwrap();
+        let mut app = TuiApp::new_with_kitty(false);
+        let apps: Vec<AppEntry> = (0..30)
+            .map(|i| AppEntry {
+                id: format!("org.app.N{i:02}"),
+                name: format!("Application Number {i:02}"),
+                summary: "A rich description that wraps nicely inside a spacious card tile".into(),
+                description: String::new(),
+                developer: None,
+                license: None,
+                homepage: None,
+                latest_version: Some("1.0".into()),
+                runtime: None,
+                categories: vec![],
+                icon_name: None,
+                icons_dir: None,
+                remote: "flathub".into(),
+                scope: InstallScope::System,
+                verified: true,
+                monthly_downloads: Some(50_000 - i as u64 * 100),
+                installed: None,
+            })
+            .collect();
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps,
+            remotes: vec![],
+            warnings: vec![],
+        });
+        // Switch from List -> CardGrid
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        terminal
+            .draw(|f| {
+                let _ = render(f, &mut app);
+            })
+            .unwrap();
+        let txt = buffer_text(&terminal);
+        let lines: Vec<&str> = txt.lines().collect();
+
+        // Fewer than 7 cards per row on 174 cols (should be 5)
+        let first_card_row = lines[4];
+        let card_borders = first_card_row.matches('┌').count();
+        assert!(card_borders <= 5, "expected <= 5 cards per row, got {card_borders}:\n{first_card_row}");
+
+        // Rightmost card border reaches right edge (within 1 col of outer box edge)
+        let right_edge = first_card_row.rfind('┐').unwrap();
+        assert!(right_edge >= 171, "expected flush right edge, got {right_edge}:\n{first_card_row}");
+
+        // Bottom row inside outer box (line index 32 for 36-high terminal with 2-line footer + outer bottom border at 33)
+        // must contain a card's bottom border '┘' (no wasted empty strip)
+        let last_inner_line = lines[32];
+        assert!(
+            last_inner_line.contains('┘'),
+            "expected cards to fill bottom of outer box without wasted gap, line 32:\n{last_inner_line}"
+        );
     }
 }
