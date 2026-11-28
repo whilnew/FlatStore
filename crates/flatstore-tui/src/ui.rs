@@ -470,16 +470,15 @@ fn render_updates(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
         .border_style(Style::default().fg(Color::DarkGray))
         .title(" Pending Updates ");
     if app.updates().is_empty() {
-        let msg = if app.updates_loading() {
-            "Checking configured remotes..."
+        let (msg, color) = if app.updates_loading() {
+            ("Checking configured remotes...", Color::DarkGray)
+        } else if app.updates_error().is_some() {
+            ("Unable to load updates (press r to retry).", Color::Red)
         } else {
-            "All installed Flatpaks are up to date."
+            ("All installed Flatpaks are up to date.", Color::DarkGray)
         };
-        let p = Paragraph::new(Line::from(Span::styled(
-            msg,
-            Style::default().fg(Color::DarkGray),
-        )))
-        .block(list_block);
+        let p = Paragraph::new(Line::from(Span::styled(msg, Style::default().fg(color))))
+            .block(list_block);
         frame.render_widget(p, chunks[1]);
     } else {
         let items: Vec<ListItem<'_>> = app
@@ -561,16 +560,15 @@ fn render_clean_unused(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
         .border_style(Style::default().fg(Color::DarkGray))
         .title(" Unused Refs ");
     if app.unused().is_empty() {
-        let msg = if app.unused_loading() {
-            "Scanning system & user installations..."
+        let (msg, color) = if app.unused_loading() {
+            ("Scanning system & user installations...", Color::DarkGray)
+        } else if app.unused_error().is_some() {
+            ("Unable to scan unused refs (press r to retry).", Color::Red)
         } else {
-            "No unused runtimes or extensions detected."
+            ("No unused runtimes or extensions detected.", Color::DarkGray)
         };
-        let p = Paragraph::new(Line::from(Span::styled(
-            msg,
-            Style::default().fg(Color::DarkGray),
-        )))
-        .block(list_block);
+        let p = Paragraph::new(Line::from(Span::styled(msg, Style::default().fg(color))))
+            .block(list_block);
         frame.render_widget(p, chunks[1]);
     } else {
         let items: Vec<ListItem<'_>> = app

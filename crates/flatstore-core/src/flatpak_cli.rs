@@ -210,8 +210,8 @@ pub fn save_and_inspect_permissions(
     inspect_permissions(app_id, scope, is_installed, Some(&dir))
 }
 
-/// Parses `LC_ALL=C flatpak remote-ls --updates --columns=application,name,version,origin,installation`.
-pub fn parse_updates_tsv(output: &str) -> Vec<PendingUpdate> {
+/// Parses `LC_ALL=C flatpak remote-ls --updates <scope_flag> --columns=application,name,version,origin`.
+pub fn parse_updates_tsv(output: &str, scope: InstallScope) -> Vec<PendingUpdate> {
     output
         .lines()
         .filter_map(|line| {
@@ -227,7 +227,6 @@ pub fn parse_updates_tsv(output: &str) -> Vec<PendingUpdate> {
             let name = cols.get(1).copied().unwrap_or(id).trim();
             let version = cols.get(2).copied().unwrap_or("").trim();
             let origin = cols.get(3).copied().unwrap_or("").trim();
-            let installation = cols.get(4).copied().unwrap_or("system");
             Some(PendingUpdate {
                 id: id.to_string(),
                 name: if name.is_empty() {
@@ -237,20 +236,25 @@ pub fn parse_updates_tsv(output: &str) -> Vec<PendingUpdate> {
                 },
                 version: version.to_string(),
                 origin: origin.to_string(),
-                scope: parse_scope(installation),
+                scope,
             })
         })
         .collect()
 }
 
-/// Queries available Flatpak updates across configured installations.
+/// Queries available Flatpak updates across system and user installations.
 pub fn list_updates() -> Result<Vec<PendingUpdate>, CoreError> {
-    let stdout = run_flatpak(&[
-        "remote-ls",
-        "--updates",
-        "--columns=application,name,version,origin,installation",
-    ])?;
-    Ok(parse_updates_tsv(&stdout))
+    let mut updates = Vec::new();
+    for scope in [InstallScope::System, InstallScope::User] {
+        let stdout = run_flatpak(&[
+            "remote-ls",
+            "--updates",
+            scope.flatpak_flag(),
+            "--columns=application,name,version,origin",
+        ])?;
+        updates.extend(parse_updates_tsv(&stdout, scope));
+    }
+    Ok(updates)
 }
 
 /// Parses `LC_ALL=C flatpak uninstall --unused` non-destructive preview output.
@@ -550,14 +554,18 @@ DICPATH=/usr/share/hunspell
 
     #[test]
     fn parses_updates_tsv_across_scopes() {
-        let out = "org.mozilla.firefox\tFirefox\t133.0\tflathub\tsystem\ncom.example.Beta\tBeta Tool\t0.2\tflathub-beta\tuser\n";
-        let updates = parse_updates_tsv(out);
-        assert_eq!(updates.len(), 2);
+        let sys_out = "org.mozilla.firefox\tFirefox\t133.0\tflathub\norg.gnome.Platform\tGNOME Application Platform version 51\t\tflathub\n";
+        let user_out = "com.example.Beta\tBeta Tool\t0.2\tflathub-beta\n";
+        let mut updates = parse_updates_tsv(sys_out, InstallScope::System);
+        updates.extend(parse_updates_tsv(user_out, InstallScope::User));
+        assert_eq!(updates.len(), 3);
         assert_eq!(updates[0].id, "org.mozilla.firefox");
         assert_eq!(updates[0].version, "133.0");
         assert_eq!(updates[0].scope, InstallScope::System);
-        assert_eq!(updates[1].id, "com.example.Beta");
-        assert_eq!(updates[1].scope, InstallScope::User);
+        assert_eq!(updates[1].id, "org.gnome.Platform");
+        assert_eq!(updates[1].version, "");
+        assert_eq!(updates[2].id, "com.example.Beta");
+        assert_eq!(updates[2].scope, InstallScope::User);
     }
 
     #[test]
