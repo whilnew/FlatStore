@@ -30,6 +30,9 @@ pub fn run() -> anyhow::Result<()> {
     while !app.should_quit() {
         while let Ok(evt) = worker.receiver().try_recv() {
             app.apply_worker_event(evt);
+            for cmd in app.drain_worker_commands() {
+                worker.send(cmd)?;
+            }
             dirty = true;
         }
 

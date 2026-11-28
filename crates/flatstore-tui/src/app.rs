@@ -1,9 +1,61 @@
+use std::path::PathBuf;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use flatstore_core::model::{AppEntry, AppKey, FilterMode, PermissionReport};
+use flatstore_core::model::{
+    AppEntry, AppKey, FilterMode, InstallScope, LifecycleOp, PermissionReport, RemoteInfo,
+};
 use flatstore_core::popularity::apply_popularity;
 use flatstore_core::search::filter_apps;
 use flatstore_core::worker::{WorkerCommand, WorkerEvent};
 use ratatui::widgets::ListState;
+
+/// Lifecycle state of an entry in the global task queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// One queued or active Flatpak lifecycle task shown inside the Task Queue modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskQueueItem {
+    pub task_id: u64,
+    pub op: LifecycleOp,
+    pub title: String,
+    pub action_label: String,
+    pub icon_path: Option<PathBuf>,
+    pub percent: Option<u8>,
+    pub status_line: String,
+    pub status: TaskStatus,
+}
+
+/// Confirmation dialog shown before dispatching mutating Flatpak commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmModal {
+    Install {
+        key: AppKey,
+        app_name: String,
+        icon_path: Option<PathBuf>,
+        available_scopes: Vec<InstallScope>,
+        scope_idx: usize,
+    },
+    Uninstall {
+        key: AppKey,
+        app_name: String,
+        icon_path: Option<PathBuf>,
+        delete_data: bool,
+    },
+    #[allow(dead_code)] // Constructed in Updates / CleanUnused screens
+    UpdateAll {
+        count: usize,
+    },
+    #[allow(dead_code)]
+    CleanUnused {
+        count: usize,
+    },
+}
 
 /// Async loading state of the detail screen's permission report.
 #[derive(Clone, Debug)]
@@ -53,6 +105,7 @@ pub enum View {
 /// Pure, testable TUI state machine.
 pub struct TuiApp {
     apps: Vec<AppEntry>,
+    remotes: Vec<RemoteInfo>,
     filtered_indices: Vec<usize>,
     list_state: ListState,
     filter_mode: FilterMode,
@@ -73,6 +126,13 @@ pub struct TuiApp {
     installed_count: usize,
     page_size: usize,
     should_quit: bool,
+    next_task_id: u64,
+    tasks: Vec<TaskQueueItem>,
+    queue_modal_open: bool,
+    queue_scroll: usize,
+    confirm_modal: Option<ConfirmModal>,
+    pending_commands: Vec<WorkerCommand>,
+    detail_needs_perm_refresh: Option<String>,
 }
 
 impl Default for TuiApp {
@@ -94,6 +154,7 @@ impl TuiApp {
         };
         Self {
             apps: Vec::new(),
+            remotes: Vec::new(),
             filtered_indices: Vec::new(),
             list_state: ListState::default(),
             filter_mode: FilterMode::All,
@@ -114,6 +175,13 @@ impl TuiApp {
             installed_count: 0,
             page_size: 15,
             should_quit: false,
+            next_task_id: 1,
+            tasks: Vec::new(),
+            queue_modal_open: false,
+            queue_scroll: 0,
+            confirm_modal: None,
+            pending_commands: Vec::new(),
+            detail_needs_perm_refresh: None,
         }
     }
 
@@ -229,6 +297,134 @@ impl TuiApp {
         self.apps.iter().find(|a| &a.key() == key)
     }
 
+    pub fn confirm_modal(&self) -> Option<&ConfirmModal> {
+        self.confirm_modal.as_ref()
+    }
+
+    pub fn queue_modal_open(&self) -> bool {
+        self.queue_modal_open
+    }
+
+    pub fn queue_scroll(&self) -> usize {
+        self.queue_scroll
+    }
+
+    /// Returns the currently executing task or, when idle, the most recently finished task.
+    pub fn active_task(&self) -> Option<&TaskQueueItem> {
+        self.tasks
+            .iter()
+            .find(|t| t.status == TaskStatus::Running)
+            .or_else(|| {
+                self.tasks
+                    .iter()
+                    .rev()
+                    .find(|t| matches!(t.status, TaskStatus::Succeeded | TaskStatus::Failed))
+            })
+    }
+
+    /// Returns queued tasks waiting in FIFO order.
+    pub fn queued_tasks(&self) -> Vec<&TaskQueueItem> {
+        self.tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Queued)
+            .collect()
+    }
+
+    /// Compact summary shown in footer while operations run or wait in the queue.
+    pub fn queue_status_badge(&self) -> Option<String> {
+        let running = self.tasks.iter().find(|t| t.status == TaskStatus::Running);
+        let queued = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Queued)
+            .count();
+        match (running, queued) {
+            (Some(r), q) => {
+                let pct = r.percent.map_or("...".to_string(), |p| format!("{p}%"));
+                if q > 0 {
+                    Some(format!("{}: {} ({pct}) · Queue: {q} [i]", r.action_label, r.title))
+                } else {
+                    Some(format!("{}: {} ({pct}) [i]", r.action_label, r.title))
+                }
+            }
+            (None, q) if q > 0 => Some(format!("Queue: {q} [i]")),
+            _ => None,
+        }
+    }
+
+    pub fn drain_worker_commands(&mut self) -> Vec<WorkerCommand> {
+        std::mem::take(&mut self.pending_commands)
+    }
+
+    #[cfg(test)]
+    pub fn enqueue_test_update_all(&mut self) {
+        let _ = self.enqueue_op(LifecycleOp::UpdateAll, "All Flatpak Apps".into(), None);
+    }
+
+    fn enqueue_op(
+        &mut self,
+        op: LifecycleOp,
+        title: String,
+        icon_path: Option<PathBuf>,
+    ) -> WorkerCommand {
+        let task_id = self.next_task_id;
+        self.next_task_id += 1;
+        let action_label = op.short_label();
+        self.tasks.push(TaskQueueItem {
+            task_id,
+            op: op.clone(),
+            title,
+            action_label,
+            icon_path,
+            percent: None,
+            status_line: "Waiting in queue...".into(),
+            status: TaskStatus::Queued,
+        });
+        self.queue_modal_open = true;
+        WorkerCommand::EnqueueOp { task_id, op }
+    }
+
+    fn configured_scopes_for_remote(&self, remote: &str, fallback: InstallScope) -> Vec<InstallScope> {
+        let mut scopes: Vec<InstallScope> = Vec::new();
+        for r in &self.remotes {
+            if r.name == remote && !scopes.contains(&r.scope) {
+                scopes.push(r.scope);
+            }
+        }
+        if scopes.is_empty() {
+            scopes.push(fallback);
+        }
+        scopes
+    }
+
+    fn open_detail_confirm_modal(&mut self, key: &AppKey) {
+        let Some(entry) = self.find_by_key(key).cloned() else {
+            return;
+        };
+        let icon_path = entry.resolve_icon_path();
+        if entry.installed.is_some() {
+            self.confirm_modal = Some(ConfirmModal::Uninstall {
+                key: entry.key(),
+                app_name: entry.name,
+                icon_path,
+                delete_data: false,
+            });
+        } else {
+            let available_scopes = self.configured_scopes_for_remote(&entry.remote, entry.scope);
+            let scope_idx = available_scopes
+                .iter()
+                .position(|&s| s == entry.scope)
+                .unwrap_or(0);
+            self.confirm_modal = Some(ConfirmModal::Install {
+                key: entry.key(),
+                app_name: entry.name,
+                icon_path,
+                available_scopes,
+                scope_idx,
+            });
+        }
+    }
+
     /// Applies an event emitted by the background worker.
     pub fn apply_worker_event(&mut self, event: WorkerEvent) {
         match event {
@@ -244,11 +440,41 @@ impl TuiApp {
                 self.loading = false;
                 self.installed_count = apps.iter().filter(|a| a.installed.is_some()).count();
                 self.apps = apps;
+                if !remotes.is_empty() || self.remotes.is_empty() {
+                    self.remotes = remotes.clone();
+                }
                 self.warnings = warnings;
                 self.refilter();
 
-                if let View::Detail { key, .. } = &self.view {
-                    if self.find_by_key(key).is_none() {
+                let remote_count = self.remotes.len().max(remotes.len());
+
+                if let View::Detail {
+                    key, permissions, ..
+                } = &mut self.view
+                {
+                    let matched = self
+                        .apps
+                        .iter()
+                        .find(|a| a.key() == *key)
+                        .or_else(|| {
+                            self.apps
+                                .iter()
+                                .find(|a| a.id == key.id && a.installed.is_some())
+                        })
+                        .or_else(|| self.apps.iter().find(|a| a.id == key.id));
+
+                    if let Some(entry) = matched {
+                        *key = entry.key();
+                        if self.detail_needs_perm_refresh.as_deref() == Some(key.id.as_str()) {
+                            self.detail_needs_perm_refresh = None;
+                            *permissions = PermissionState::Loading;
+                            self.pending_commands.push(WorkerCommand::LoadPermissions {
+                                app_id: key.id.clone(),
+                                scope: key.scope,
+                                is_installed: entry.installed.is_some(),
+                            });
+                        }
+                    } else {
                         self.view = View::Browse;
                     }
                 }
@@ -262,7 +488,7 @@ impl TuiApp {
                     "Ready: {} apps, {} installed across {} remote(s){}",
                     self.apps.len(),
                     self.installed_count,
-                    remotes.len(),
+                    remote_count,
                     warn_suffix
                 );
             }
@@ -291,11 +517,65 @@ impl TuiApp {
                 self.loading = false;
                 self.status_message = format!("Load failed: {err}");
             }
+            WorkerEvent::OpStarted { task_id } => {
+                if let Some(item) = self.tasks.iter_mut().find(|t| t.task_id == task_id) {
+                    item.status = TaskStatus::Running;
+                    item.status_line = "Starting...".into();
+                }
+            }
+            WorkerEvent::OpProgress {
+                task_id,
+                line,
+                percent,
+            } => {
+                if let Some(item) = self.tasks.iter_mut().find(|t| t.task_id == task_id) {
+                    item.status_line = line;
+                    if let Some(pct) = percent {
+                        item.percent = Some(pct);
+                    }
+                }
+            }
+            WorkerEvent::OpFinished {
+                task_id,
+                ok,
+                summary,
+            } => {
+                let mut finished_target: Option<(String, Option<(String, InstallScope)>)> = None;
+                if let Some(item) = self.tasks.iter_mut().find(|t| t.task_id == task_id) {
+                    item.status = if ok {
+                        TaskStatus::Succeeded
+                    } else {
+                        TaskStatus::Failed
+                    };
+                    item.status_line = summary.clone();
+                    if ok {
+                        item.percent = Some(100);
+                        if let Some(app_id) = item.op.target_app_id() {
+                            let new_target = match &item.op {
+                                LifecycleOp::Install { remote, scope, .. } => {
+                                    Some((remote.clone(), *scope))
+                                }
+                                _ => None,
+                            };
+                            finished_target = Some((app_id.to_string(), new_target));
+                        }
+                    }
+                }
+                if let Some((app_id, maybe_scope)) = finished_target {
+                    self.detail_needs_perm_refresh = Some(app_id.clone());
+                    if let View::Detail { key, .. } = &mut self.view {
+                        if key.id == app_id {
+                            if let Some((remote, scope)) = maybe_scope {
+                                key.remote = remote;
+                                key.scope = scope;
+                            }
+                        }
+                    }
+                }
+                self.status_message = summary;
+            }
             WorkerEvent::UpdatesLoaded(_)
             | WorkerEvent::UnusedLoaded(_)
-            | WorkerEvent::OpStarted { .. }
-            | WorkerEvent::OpProgress { .. }
-            | WorkerEvent::OpFinished { .. }
             | WorkerEvent::OverridesSaved { .. } => {}
         }
     }
@@ -306,30 +586,62 @@ impl TuiApp {
             return None;
         }
 
-        match &mut self.view {
-            View::Detail { scroll, .. } => match key.code {
+        if self.confirm_modal.is_some() {
+            return self.handle_confirm_key(key);
+        }
+
+        if self.queue_modal_open {
+            self.handle_queue_modal_key(key);
+            return None;
+        }
+
+        let in_search = matches!(self.view, View::Browse) && self.search_focused;
+        if !in_search && !self.view_menu_open && matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I'))
+        {
+            self.queue_modal_open = true;
+            self.queue_scroll = 0;
+            return None;
+        }
+
+        match self.view.clone() {
+            View::Detail { key: detail_key, scroll, .. } => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
                     self.view = View::Browse;
                     None
                 }
+                KeyCode::Enter => {
+                    self.open_detail_confirm_modal(&detail_key);
+                    None
+                }
                 KeyCode::Char('j') | KeyCode::Down => {
-                    *scroll = scroll.saturating_add(1);
+                    if let View::Detail { scroll, .. } = &mut self.view {
+                        *scroll = scroll.saturating_add(1);
+                    }
                     None
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
-                    *scroll = scroll.saturating_sub(1);
+                    if let View::Detail { scroll, .. } = &mut self.view {
+                        *scroll = scroll.saturating_sub(1);
+                    }
                     None
                 }
                 KeyCode::PageDown => {
-                    *scroll = scroll.saturating_add(10);
+                    if let View::Detail { scroll, .. } = &mut self.view {
+                        *scroll = scroll.saturating_add(10);
+                    }
                     None
                 }
                 KeyCode::PageUp => {
-                    *scroll = scroll.saturating_sub(10);
+                    if let View::Detail { scroll, .. } = &mut self.view {
+                        *scroll = scroll.saturating_sub(10);
+                    }
                     None
                 }
                 KeyCode::Char('g') => {
-                    *scroll = 0;
+                    let _ = scroll;
+                    if let View::Detail { scroll, .. } = &mut self.view {
+                        *scroll = 0;
+                    }
                     None
                 }
                 _ => None,
@@ -344,6 +656,114 @@ impl TuiApp {
                     self.handle_browse_key(key)
                 }
             }
+        }
+    }
+
+    fn handle_confirm_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
+        let mut modal = self.confirm_modal.take()?;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => None,
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l')
+            | KeyCode::Tab => {
+                if let ConfirmModal::Install {
+                    available_scopes,
+                    scope_idx,
+                    ..
+                } = &mut modal
+                {
+                    if available_scopes.len() > 1 {
+                        *scope_idx = (*scope_idx + 1) % available_scopes.len();
+                    }
+                } else if let ConfirmModal::Uninstall { delete_data, .. } = &mut modal {
+                    *delete_data = !*delete_data;
+                }
+                self.confirm_modal = Some(modal);
+                None
+            }
+            KeyCode::Char(' ') => {
+                if let ConfirmModal::Uninstall { delete_data, .. } = &mut modal {
+                    *delete_data = !*delete_data;
+                }
+                self.confirm_modal = Some(modal);
+                None
+            }
+            KeyCode::Enter => match modal {
+                ConfirmModal::Install {
+                    key,
+                    app_name,
+                    icon_path,
+                    available_scopes,
+                    scope_idx,
+                } => {
+                    let scope = available_scopes
+                        .get(scope_idx)
+                        .copied()
+                        .unwrap_or(key.scope);
+                    Some(self.enqueue_op(
+                        LifecycleOp::Install {
+                            app_id: key.id,
+                            remote: key.remote,
+                            scope,
+                        },
+                        app_name,
+                        icon_path,
+                    ))
+                }
+                ConfirmModal::Uninstall {
+                    key,
+                    app_name,
+                    icon_path,
+                    delete_data,
+                } => Some(self.enqueue_op(
+                    LifecycleOp::Uninstall {
+                        app_id: key.id,
+                        scope: key.scope,
+                        delete_data,
+                    },
+                    app_name,
+                    icon_path,
+                )),
+                ConfirmModal::UpdateAll { .. } => Some(self.enqueue_op(
+                    LifecycleOp::UpdateAll,
+                    "All Flatpak Apps".into(),
+                    None,
+                )),
+                ConfirmModal::CleanUnused { .. } => Some(self.enqueue_op(
+                    LifecycleOp::CleanUnused,
+                    "Unused Flatpak Runtimes".into(),
+                    None,
+                )),
+            },
+            _ => {
+                self.confirm_modal = Some(modal);
+                None
+            }
+        }
+    }
+
+    fn handle_queue_modal_key(&mut self, key: KeyEvent) {
+        let queued_len = self.queued_tasks().len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('i') | KeyCode::Char('I') => {
+                self.queue_modal_open = false;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.queue_scroll + 1 < queued_len {
+                    self.queue_scroll += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.queue_scroll = self.queue_scroll.saturating_sub(1);
+            }
+            KeyCode::Char('c') => {
+                self.tasks
+                    .retain(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Running));
+                self.queue_scroll = 0;
+            }
+            _ => {}
         }
     }
 
@@ -885,5 +1305,203 @@ mod tests {
         assert_eq!(app.selected_index(), Some(0));
         app.handle_key(key(KeyCode::Char('G')));
         assert_eq!(app.selected_index(), Some(5));
+    }
+
+    #[test]
+    fn enter_on_detail_confirms_and_enqueues_multi_app_queue() {
+        let mut app = TuiApp::new_with_kitty(false);
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: sample_apps(),
+            remotes: vec![flatstore_core::model::RemoteInfo {
+                name: "flathub".into(),
+                title: "Flathub".into(),
+                scope: InstallScope::System,
+            }],
+            warnings: vec![],
+        });
+
+        // Open Detail for first item (org.gimp.GIMP, uninstalled)
+        assert_eq!(app.selected_entry().unwrap().id, "org.gimp.GIMP");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.view(), View::Detail { .. }));
+
+        // Press Enter -> opens Install confirmation modal
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(app.confirm_modal().is_some());
+
+        // Confirm -> emits EnqueueOp and opens queue modal
+        let cmd1 = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            cmd1,
+            Some(WorkerCommand::EnqueueOp {
+                task_id: 1,
+                op: flatstore_core::model::LifecycleOp::Install {
+                    scope: InstallScope::System,
+                    ..
+                }
+            })
+        ));
+        assert!(app.confirm_modal().is_none());
+        assert!(app.queue_modal_open());
+
+        // Toggle queue closed, return to Browse, select installed Zen app, queue Uninstall --delete-data
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(!app.queue_modal_open());
+        app.handle_key(key(KeyCode::Esc)); // back to Browse
+        app.handle_key(key(KeyCode::Char('j'))); // Quad
+        app.handle_key(key(KeyCode::Char('j'))); // Zen
+        assert_eq!(app.selected_entry().unwrap().id, "app.zen_browser.zen");
+        app.handle_key(key(KeyCode::Enter)); // Detail
+        app.handle_key(key(KeyCode::Enter)); // Uninstall confirm modal
+        app.handle_key(key(KeyCode::Char(' '))); // toggle --delete-data
+        let cmd2 = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            cmd2,
+            Some(WorkerCommand::EnqueueOp {
+                task_id: 2,
+                op: flatstore_core::model::LifecycleOp::Uninstall {
+                    delete_data: true,
+                    ..
+                }
+            })
+        ));
+        assert!(app.queue_modal_open());
+
+        // Simulate worker progress
+        app.apply_worker_event(WorkerEvent::OpStarted { task_id: 1 });
+        app.apply_worker_event(WorkerEvent::OpProgress {
+            task_id: 1,
+            line: "Downloading 48%".into(),
+            percent: Some(48),
+        });
+        let active = app.active_task().unwrap();
+        assert_eq!(active.task_id, 1);
+        assert_eq!(active.percent, Some(48));
+        assert_eq!(active.status, TaskStatus::Running);
+        assert_eq!(app.queued_tasks().len(), 1);
+        assert_eq!(app.queued_tasks()[0].task_id, 2);
+
+        app.apply_worker_event(WorkerEvent::OpFinished {
+            task_id: 1,
+            ok: true,
+            summary: "Installed".into(),
+        });
+        app.apply_worker_event(WorkerEvent::OpStarted { task_id: 2 });
+        assert_eq!(app.active_task().unwrap().task_id, 2);
+        assert!(app.queued_tasks().is_empty());
+    }
+
+    #[test]
+    fn global_i_toggles_queue_from_browse_and_detail_but_ignores_search() {
+        let mut app = TuiApp::new_with_kitty(false);
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: sample_apps(),
+            remotes: vec![],
+            warnings: vec![],
+        });
+
+        // Search focused captures 'i'
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(!app.queue_modal_open());
+        assert_eq!(app.query(), "i");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(app.queue_modal_open());
+        app.handle_key(key(KeyCode::Char('I')));
+        assert!(!app.queue_modal_open());
+
+        // Clear query and open Detail, then toggle with 'I'
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.view(), View::Detail { .. }));
+        app.handle_key(key(KeyCode::Char('I')));
+        assert!(app.queue_modal_open());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.queue_modal_open());
+        assert!(matches!(app.view(), View::Detail { .. }));
+    }
+
+    #[test]
+    fn post_install_syncs_detail_scope_and_reloads_permissions() {
+        let mut app = TuiApp::new_with_kitty(false);
+        let initial_apps = sample_apps();
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: initial_apps,
+            remotes: vec![
+                flatstore_core::model::RemoteInfo {
+                    name: "flathub".into(),
+                    title: "Flathub".into(),
+                    scope: InstallScope::System,
+                },
+                flatstore_core::model::RemoteInfo {
+                    name: "flathub".into(),
+                    title: "Flathub User".into(),
+                    scope: InstallScope::User,
+                },
+            ],
+            warnings: vec![],
+        });
+
+        // Select org.gimp.GIMP (System), open Detail, open Confirm, switch scope -> User
+        assert_eq!(app.selected_entry().unwrap().id, "org.gimp.GIMP");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Right)); // switch scope System -> User
+        let cmd = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            cmd,
+            Some(WorkerCommand::EnqueueOp {
+                op: flatstore_core::model::LifecycleOp::Install {
+                    scope: InstallScope::User,
+                    ..
+                },
+                ..
+            })
+        ));
+        app.handle_key(key(KeyCode::Esc)); // close queue modal, still in Detail
+
+        app.apply_worker_event(WorkerEvent::OpStarted { task_id: 1 });
+        app.apply_worker_event(WorkerEvent::OpFinished {
+            task_id: 1,
+            ok: true,
+            summary: "Done".into(),
+        });
+
+        let mut updated_apps = sample_apps();
+        updated_apps[1].scope = InstallScope::User;
+        updated_apps[1].installed = Some(InstalledApp {
+            id: "org.gimp.GIMP".into(),
+            name: "GIMP".into(),
+            version: "3.0.2".into(),
+            origin: "flathub".into(),
+            scope: InstallScope::User,
+            arch: "x86_64".into(),
+            branch: "stable".into(),
+        });
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: updated_apps,
+            remotes: vec![],
+            warnings: vec![],
+        });
+
+        match app.view() {
+            View::Detail { key, .. } => {
+                assert_eq!(key.id, "org.gimp.GIMP");
+                assert_eq!(key.scope, InstallScope::User);
+            }
+            other => panic!("expected Detail, got {other:?}"),
+        }
+        let followups = app.drain_worker_commands();
+        assert!(matches!(
+            followups.as_slice(),
+            [WorkerCommand::LoadPermissions {
+                scope: InstallScope::User,
+                is_installed: true,
+                ..
+            }]
+        ));
     }
 }

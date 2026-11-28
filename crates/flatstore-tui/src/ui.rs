@@ -5,10 +5,12 @@ use flatstore_core::model::{AppEntry, FilterMode};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{PermissionState, TuiApp, View, ViewMode};
+use crate::app::{
+    ConfirmModal, PermissionState, TaskQueueItem, TaskStatus, TuiApp, View, ViewMode,
+};
 use crate::kitty::{placeholder_symbol, IconPlacement};
 
 /// Metadata produced during frame rendering for post-draw Kitty icon placement.
@@ -29,7 +31,7 @@ pub fn render_with_placeholders(
     placeholder_ids: Option<&HashMap<PathBuf, u8>>,
 ) -> RenderFrameInfo {
     let area = frame.area();
-    match app.view().clone() {
+    let mut frame_info = match app.view().clone() {
         View::Browse => render_browse(frame, area, app, placeholder_ids),
         View::Detail {
             key,
@@ -50,7 +52,21 @@ pub fn render_with_placeholders(
                 render_browse(frame, area, app, placeholder_ids)
             }
         }
+    };
+
+    if app.queue_modal_open() {
+        frame_info.should_render_icons = false;
+        frame_info.icon_placements.clear();
+        render_queue_modal(frame, area, app, placeholder_ids, &mut frame_info);
     }
+
+    if let Some(modal) = app.confirm_modal() {
+        frame_info.should_render_icons = false;
+        frame_info.icon_placements.clear();
+        render_confirm_modal(frame, area, modal);
+    }
+
+    frame_info
 }
 
 fn render_browse(
@@ -181,8 +197,13 @@ fn render_browse(
         }
     }
 
+    let status_text = if let Some(q_badge) = app.queue_status_badge() {
+        format!("{}   |   {q_badge}", app.status_message())
+    } else {
+        app.status_message().to_string()
+    };
     let mut footer_lines = vec![Line::from(Span::styled(
-        app.status_message(),
+        status_text,
         Style::default().fg(Color::Cyan),
     ))];
     if let Some(env_warn) = app.env_warning() {
@@ -208,7 +229,7 @@ fn render_browse(
         "h/j/k/l: Grid"
     };
     footer_lines.push(Line::from(Span::styled(
-        format!("/: Search  v: View  Tab: Filter  {nav_hint}  Enter: Details  r: Refresh  q: Quit"),
+        format!("/: Search  v: View  i: Queue  Tab: Filter  {nav_hint}  Enter: Details  r: Refresh  q: Quit"),
         Style::default().fg(Color::DarkGray),
     )));
     let footer = Paragraph::new(footer_lines);
@@ -421,13 +442,17 @@ fn tile_meta_line(entry: &AppEntry, max_width: usize) -> String {
     truncate_chars(&parts.join(" · "), max_width.max(1))
 }
 
+fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
+    let w = max_w.min(area.width.saturating_sub(4)).max(10.min(area.width));
+    let h = max_h.min(area.height.saturating_sub(2)).max(6.min(area.height));
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
 fn render_view_menu(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let modes = app.available_view_modes();
-    let popup_w = 56u16.min(area.width.saturating_sub(4));
-    let popup_h = (modes.len() as u16 + 4).min(area.height.saturating_sub(2));
-    let popup_x = area.x + area.width.saturating_sub(popup_w) / 2;
-    let popup_y = area.y + area.height.saturating_sub(popup_h) / 2;
-    let popup_rect = Rect::new(popup_x, popup_y, popup_w, popup_h);
+    let popup_rect = centered_rect(area, 56, modes.len() as u16 + 4);
 
     frame.render_widget(Clear, popup_rect);
     let lines: Vec<Line<'_>> = modes
@@ -465,6 +490,366 @@ fn render_view_menu(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             .title(" Display Mode (j/k, Enter, Esc) "),
     );
     frame.render_widget(modal, popup_rect);
+}
+
+fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, modal: &ConfirmModal) {
+    let popup = centered_rect(area, 64, 11);
+    frame.render_widget(Clear, popup);
+
+    let (title, lines, accent) = match modal {
+        ConfirmModal::Install {
+            key,
+            app_name,
+            available_scopes,
+            scope_idx,
+            ..
+        } => {
+            let scopes_line = if available_scopes.len() > 1 {
+                let tags: Vec<String> = available_scopes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let lbl = s.short_label();
+                        if i == *scope_idx {
+                            format!("[{lbl}]")
+                        } else {
+                            format!(" {lbl} ")
+                        }
+                    })
+                    .collect();
+                format!("Scope (←/→ or Tab): {}", tags.join("  "))
+            } else {
+                let lbl = available_scopes
+                    .first()
+                    .copied()
+                    .unwrap_or(key.scope)
+                    .short_label();
+                format!("Scope: [{lbl}] (configured on remote '{}')", key.remote)
+            };
+            (
+                " Confirm Install ",
+                vec![
+                    Line::from(Span::styled(
+                        format!("Install {app_name}?"),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        format!("ID: {}   Remote: {}", key.id, key.remote),
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    Line::default(),
+                    Line::from(Span::styled(scopes_line, Style::default().fg(Color::Cyan))),
+                    Line::default(),
+                    Line::from(Span::styled(
+                        "Enter: Add to Install Queue   Esc/q: Cancel",
+                        Style::default().fg(Color::Green),
+                    )),
+                ],
+                Color::Green,
+            )
+        }
+        ConfirmModal::Uninstall {
+            key,
+            app_name,
+            delete_data,
+            ..
+        } => {
+            let checkbox = if *delete_data { "[x]" } else { "[ ]" };
+            (
+                " Confirm Uninstall ",
+                vec![
+                    Line::from(Span::styled(
+                        format!("Uninstall {app_name}?"),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        format!("ID: {}   Scope: {}", key.id, key.scope.short_label()),
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    Line::default(),
+                    Line::from(Span::styled(
+                        format!("{checkbox} Delete app user data (--delete-data) [Space]"),
+                        Style::default().fg(if *delete_data { Color::Red } else { Color::White }),
+                    )),
+                    Line::default(),
+                    Line::from(Span::styled(
+                        "Enter: Add to Queue   Esc/q: Cancel",
+                        Style::default().fg(Color::Yellow),
+                    )),
+                ],
+                Color::Yellow,
+            )
+        }
+        ConfirmModal::UpdateAll { count } => (
+            " Confirm Update All ",
+            vec![
+                Line::from(Span::styled(
+                    format!("Update all pending Flatpaks ({count} app(s) reported)?"),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "Runs: flatpak update -y --noninteractive",
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Line::default(),
+                Line::from(Span::styled(
+                    "Enter: Enqueue Update All   Esc/q: Cancel",
+                    Style::default().fg(Color::Green),
+                )),
+            ],
+            Color::Green,
+        ),
+        ConfirmModal::CleanUnused { count } => (
+            " Confirm Clean Unused ",
+            vec![
+                Line::from(Span::styled(
+                    format!("Remove {count} unused runtime/extension ref(s)?"),
+                    Style::default().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "Runs: flatpak uninstall -y --noninteractive --unused",
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Line::default(),
+                Line::from(Span::styled(
+                    "Enter: Enqueue Clean Unused   Esc/q: Cancel",
+                    Style::default().fg(Color::Yellow),
+                )),
+            ],
+            Color::Yellow,
+        ),
+    };
+
+    let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(accent))
+            .title(title),
+    );
+    frame.render_widget(widget, popup);
+}
+
+fn render_queue_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    placeholder_ids: Option<&HashMap<PathBuf, u8>>,
+    frame_info: &mut RenderFrameInfo,
+) {
+    let target_w = ((area.width as u32 * 78) / 100).max(52) as u16;
+    let target_h = ((area.height as u32 * 80) / 100).max(18) as u16;
+    let popup = centered_rect(area, target_w, target_h);
+    frame.render_widget(Clear, popup);
+
+    let outer_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Install & Task Queue ");
+    let inner = outer_block.inner(popup);
+    frame.render_widget(outer_block, popup);
+
+    if inner.height < 6 || inner.width < 16 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(7),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    // 1. Installing (Active / Latest task)
+    let installing_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(" Installing ");
+    let installing_inner = installing_block.inner(chunks[0]);
+    frame.render_widget(installing_block, chunks[0]);
+    if let Some(active) = app.active_task() {
+        render_queue_card(
+            frame,
+            installing_inner,
+            active,
+            app.kitty_supported(),
+            placeholder_ids,
+            frame_info,
+        );
+    } else {
+        let idle = Paragraph::new(Line::from(Span::styled(
+            "Idle — press Enter on any app Detail to Install / Uninstall.",
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(idle, installing_inner);
+    }
+
+    // 2. Queue (Vertical stack of full-width cards)
+    let queued = app.queued_tasks();
+    let queue_title = format!(" Queue ({}) ", queued.len());
+    let queue_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(queue_title);
+    let queue_inner = queue_block.inner(chunks[1]);
+    frame.render_widget(queue_block, chunks[1]);
+
+    if queued.is_empty() {
+        let empty = Paragraph::new(Line::from(Span::styled(
+            "(Queue is empty)",
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(empty, queue_inner);
+    } else {
+        let card_h = 5u16;
+        let max_cards = (queue_inner.height / card_h).max(1) as usize;
+        let start = app.queue_scroll().min(queued.len().saturating_sub(1));
+        for (slot, item) in queued.iter().skip(start).take(max_cards).enumerate() {
+            let y = queue_inner.y + (slot as u16) * card_h;
+            let h = card_h.min(queue_inner.y + queue_inner.height - y);
+            let card_rect = Rect::new(queue_inner.x, y, queue_inner.width, h);
+            render_queue_card(
+                frame,
+                card_rect,
+                item,
+                app.kitty_supported(),
+                placeholder_ids,
+                frame_info,
+            );
+        }
+    }
+
+    // 3. Footer hint
+    let hint = Paragraph::new(Line::from(Span::styled(
+        "j/k: Scroll Queue   c: Clear Finished   i/Esc: Close",
+        Style::default().fg(Color::DarkGray),
+    )));
+    frame.render_widget(hint, chunks[2]);
+}
+
+fn render_queue_card(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    item: &TaskQueueItem,
+    kitty_supported: bool,
+    placeholder_ids: Option<&HashMap<PathBuf, u8>>,
+    frame_info: &mut RenderFrameInfo,
+) {
+    if area.width < 12 || area.height < 3 {
+        return;
+    }
+
+    let (border_color, state_tag, tag_color) = match item.status {
+        TaskStatus::Running => (Color::Yellow, "Running", Color::Yellow),
+        TaskStatus::Queued => (Color::DarkGray, "Queued", Color::Cyan),
+        TaskStatus::Succeeded => (Color::Green, "Done", Color::Green),
+        TaskStatus::Failed => (Color::Red, "Failed", Color::Red),
+    };
+
+    let card_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color));
+    let inner = card_block.inner(area);
+    frame.render_widget(card_block, area);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let maybe_icon = if kitty_supported {
+        item.icon_path.as_ref()
+    } else {
+        None
+    };
+
+    let text_area = if let Some(path) = maybe_icon {
+        if inner.width >= 20 && inner.height >= 3 {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(8), Constraint::Min(10)])
+                .split(inner);
+            let icon_rect = Rect::new(cols[0].x + 1, cols[0].y, 6, 3);
+            if let Some(ids) = placeholder_ids {
+                if let Some(&id) = ids.get(path) {
+                    render_placeholder_cells(frame.buffer_mut(), icon_rect, id);
+                }
+            }
+            frame_info.should_render_icons = true;
+            frame_info.icon_placements.push(IconPlacement {
+                path: Some(path.clone()),
+                area: icon_rect,
+            });
+            cols[1]
+        } else {
+            inner
+        }
+    } else {
+        inner
+    };
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(text_area);
+
+    // Top row: App title + action tag + status badge
+    let top_line = Line::from(vec![
+        Span::styled(
+            item.title.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" · {} ", item.action_label),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(
+            format!("[{state_tag}]"),
+            Style::default().fg(tag_color).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(top_line), rows[0]);
+
+    // Middle status line (or if height < 3, progress bar fills remaining row)
+    if rows.len() >= 3 && inner.height >= 3 {
+        let status_trimmed = truncate_chars(&item.status_line, rows[1].width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                status_trimmed,
+                Style::default().fg(Color::Gray),
+            ))),
+            rows[1],
+        );
+    }
+
+    let bar_row = *rows.last().unwrap();
+    let ratio = match item.status {
+        TaskStatus::Succeeded => 1.0,
+        _ => f64::from(item.percent.unwrap_or(0).min(100)) / 100.0,
+    };
+    let bar_label = match (item.status, item.percent) {
+        (TaskStatus::Queued, _) => "Queued".to_string(),
+        (TaskStatus::Succeeded, _) => "100%".to_string(),
+        (TaskStatus::Failed, Some(p)) => format!("Failed ({p}%)"),
+        (TaskStatus::Failed, None) => "Failed".to_string(),
+        (TaskStatus::Running, Some(p)) => format!("{p}%"),
+        (TaskStatus::Running, None) => "...".to_string(),
+    };
+    let gauge = Gauge::default()
+        .gauge_style(
+            Style::default()
+                .fg(border_color)
+                .bg(Color::DarkGray),
+        )
+        .ratio(ratio)
+        .label(bar_label);
+    frame.render_widget(gauge, bar_row);
 }
 
 fn format_list_item(entry: &AppEntry, row_width: usize) -> ListItem<'static> {
@@ -1305,6 +1690,111 @@ mod tests {
         assert!(
             last_inner_line.contains('┘'),
             "expected cards to fill bottom of outer box without wasted gap, line 32:\n{last_inner_line}"
+        );
+    }
+
+    #[test]
+    fn ui_queue_modal_renders_left_icon_on_kitty_and_flush_left_without_kitty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let icons = tmp.path().join("icons");
+        std::fs::create_dir_all(icons.join("64x64")).unwrap();
+        let gimp_png = icons.join("64x64/org.gimp.GIMP.png");
+        std::fs::write(&gimp_png, b"fake-png").unwrap();
+
+        let make_apps = || {
+            vec![AppEntry {
+                id: "org.gimp.GIMP".into(),
+                name: "GIMP".into(),
+                summary: "Image Editor".into(),
+                description: String::new(),
+                developer: None,
+                license: None,
+                homepage: None,
+                latest_version: Some("3.0".into()),
+                runtime: None,
+                categories: vec![],
+                icon_name: Some("org.gimp.GIMP.png".into()),
+                icons_dir: Some(icons.clone()),
+                remote: "flathub".into(),
+                scope: InstallScope::System,
+                verified: true,
+                monthly_downloads: Some(80_000),
+                installed: None,
+            }]
+        };
+
+        // 1. Kitty supported: Installing card shows GIMP icon on left, and UpdateAll card sits flush left
+        let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+        let mut kitty_app = TuiApp::new_with_kitty(true);
+        kitty_app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: make_apps(),
+            remotes: vec![],
+            warnings: vec![],
+        });
+        kitty_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // Detail
+        kitty_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // Confirm
+        kitty_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // Enqueue #1 + open queue
+        kitty_app.enqueue_test_update_all(); // Enqueue #2 (UpdateAll -> no icon)
+        kitty_app.apply_worker_event(WorkerEvent::OpStarted { task_id: 1 });
+        kitty_app.apply_worker_event(WorkerEvent::OpProgress {
+            task_id: 1,
+            line: "Downloading 60%".into(),
+            percent: Some(60),
+        });
+
+        let mut info = RenderFrameInfo::default();
+        terminal
+            .draw(|f| {
+                info = render(f, &mut kitty_app);
+            })
+            .unwrap();
+        assert!(info.should_render_icons);
+        assert_eq!(info.icon_placements.len(), 1);
+        assert_eq!(
+            info.icon_placements[0].path.as_deref(),
+            Some(gimp_png.as_path())
+        );
+        let txt = buffer_text(&terminal);
+        assert!(txt.contains("Install & Task Queue"), "modal:\n{txt}");
+        assert!(txt.contains("Installing"), "modal:\n{txt}");
+        assert!(txt.contains("Queue"), "modal:\n{txt}");
+        assert!(txt.contains("60%"), "modal:\n{txt}");
+
+        // 2. Non-Kitty: 0 icon placements, both GIMP and Update All shift flush left inside their cards
+        let mut plain_app = TuiApp::new_with_kitty(false);
+        plain_app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: make_apps(),
+            remotes: vec![],
+            warnings: vec![],
+        });
+        plain_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        plain_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        plain_app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        plain_app.apply_worker_event(WorkerEvent::OpStarted { task_id: 1 });
+        plain_app.apply_worker_event(WorkerEvent::OpProgress {
+            task_id: 1,
+            line: "Installing 75%".into(),
+            percent: Some(75),
+        });
+
+        let mut plain_info = RenderFrameInfo::default();
+        terminal
+            .draw(|f| {
+                plain_info = render(f, &mut plain_app);
+            })
+            .unwrap();
+        assert!(!plain_info.should_render_icons);
+        assert!(plain_info.icon_placements.is_empty());
+        let plain_txt = buffer_text(&terminal);
+        let gimp_line = plain_txt
+            .lines()
+            .find(|l| l.contains("GIMP") && l.contains("Install"))
+            .expect("GIMP line missing");
+        let card_left = gimp_line.find('│').unwrap();
+        let name_col = gimp_line.find("GIMP").unwrap();
+        assert!(
+            name_col <= card_left + 4,
+            "expected GIMP pushed flush-left without icon gap in {gimp_line:?}"
         );
     }
 }
