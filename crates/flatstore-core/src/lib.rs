@@ -2,6 +2,7 @@ pub mod appstream;
 pub mod catalog;
 pub mod flatpak_cli;
 pub mod model;
+pub mod popularity;
 pub mod search;
 pub mod worker;
 
