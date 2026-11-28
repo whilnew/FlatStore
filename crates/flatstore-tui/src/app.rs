@@ -396,6 +396,8 @@ mod tests {
                 icon_name: None,
                 remote: "flathub".into(),
                 scope: InstallScope::User,
+                verified: false,
+                monthly_downloads: None,
                 installed: Some(InstalledApp {
                     id: "app.zen_browser.zen".into(),
                     name: "Zen".into(),
@@ -420,6 +422,8 @@ mod tests {
                 icon_name: None,
                 remote: "flathub".into(),
                 scope: InstallScope::System,
+                verified: false,
+                monthly_downloads: None,
                 installed: None,
             },
             AppEntry {
@@ -436,6 +440,8 @@ mod tests {
                 icon_name: None,
                 remote: "flathub".into(),
                 scope: InstallScope::System,
+                verified: false,
+                monthly_downloads: None,
                 installed: None,
             },
         ]

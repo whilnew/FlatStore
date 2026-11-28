@@ -71,6 +71,8 @@ mod tests {
             icon_name: None,
             remote: "flathub".into(),
             scope: InstallScope::System,
+            verified: false,
+            monthly_downloads: None,
             installed: if installed {
                 Some(InstalledApp {
                     id: id.into(),

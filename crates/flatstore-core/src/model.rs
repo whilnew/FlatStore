@@ -69,6 +69,8 @@ pub struct AppEntry {
     pub icon_name: Option<String>,
     pub remote: String,
     pub scope: InstallScope,
+    pub verified: bool,
+    pub monthly_downloads: Option<u64>,
     pub installed: Option<InstalledApp>,
 }
 
@@ -106,6 +108,8 @@ impl AppEntry {
             icon_name: None,
             remote: app.origin.clone(),
             scope: app.scope,
+            verified: false,
+            monthly_downloads: None,
             installed: Some(app),
         }
     }

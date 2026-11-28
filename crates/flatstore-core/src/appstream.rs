@@ -159,6 +159,7 @@ struct ComponentBuilder {
     categories: Vec<String>,
     icon_name: Option<String>,
     icon_score: u8,
+    verified: bool,
 }
 
 impl ComponentBuilder {
@@ -188,6 +189,8 @@ impl ComponentBuilder {
             icon_name: self.icon_name.filter(|s| !s.is_empty()),
             remote: remote.to_string(),
             scope,
+            verified: self.verified,
+            monthly_downloads: None,
             installed: None,
         })
     }
@@ -205,6 +208,7 @@ enum ActiveField {
     Category,
     Bundle,
     Icon(u8),
+    VerifiedCustom,
 }
 
 /// Streams AppStream XML from `reader`, filtering to application components and deduplicating by ID.
@@ -228,6 +232,7 @@ pub fn parse_appstream_reader<R: BufRead>(
     let mut in_developer = false;
     let mut in_categories = false;
     let mut in_releases = false;
+    let mut in_custom = false;
 
     loop {
         match xml.read_event_into(&mut buf) {
@@ -310,6 +315,16 @@ pub fn parse_appstream_reader<R: BufRead>(
                         }
                         (4, b"release") if in_releases => {
                             record_release(&mut comp, e);
+                        }
+                        (3, b"custom") => {
+                            in_custom = true;
+                        }
+                        (4, b"value")
+                            if in_custom
+                                && attr_eq(e, b"key", b"flathub::verification::verified") =>
+                        {
+                            text_buf.clear();
+                            active_field = Some((ActiveField::VerifiedCustom, depth));
                         }
                         (3, b"bundle") if attr_eq(e, b"type", b"flatpak") => {
                             if let Some(rt) = attr_string(e, b"runtime") {
@@ -397,6 +412,7 @@ pub fn parse_appstream_reader<R: BufRead>(
                         b"developer" => in_developer = false,
                         b"categories" => in_categories = false,
                         b"releases" => in_releases = false,
+                        b"custom" => in_custom = false,
                         _ => {}
                     }
                 } else if depth == 2 && tag_bytes == b"component" {
@@ -413,6 +429,7 @@ pub fn parse_appstream_reader<R: BufRead>(
                     in_developer = false;
                     in_categories = false;
                     in_releases = false;
+                    in_custom = false;
                     active_field = None;
                 }
 
@@ -495,6 +512,9 @@ fn finish_field(comp: &mut ComponentBuilder, field: ActiveField, text_buf: &str,
                 comp.icon_name = Some(trimmed.to_string());
                 comp.icon_score = score;
             }
+        }
+        ActiveField::VerifiedCustom => {
+            comp.verified = trimmed.eq_ignore_ascii_case("true");
         }
     }
 }
@@ -783,5 +803,30 @@ mod tests {
             Some("org.freedesktop.Platform/x86_64/25.08")
         );
         assert_eq!(apps[1].id, "com.bitwarden.desktop");
+    }
+
+    #[test]
+    fn parses_flathub_verified_custom_tag() {
+        let xml = r#"<components>
+  <component type="desktop-application">
+    <id>org.verified.App</id>
+    <name>Verified App</name>
+    <custom>
+      <value key="flathub::verification::verified">true</value>
+    </custom>
+  </component>
+  <component type="desktop-application">
+    <id>org.unverified.App</id>
+    <name>Unverified App</name>
+    <custom>
+      <value key="flathub::verification::verified">false</value>
+    </custom>
+  </component>
+</components>"#;
+        let apps = parse_appstream_reader(BufReader::new(xml.as_bytes()), "flathub", InstallScope::System)
+            .expect("should parse");
+        assert_eq!(apps.len(), 2);
+        assert!(apps[0].verified);
+        assert!(!apps[1].verified);
     }
 }

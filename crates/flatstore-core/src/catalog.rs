@@ -65,6 +65,8 @@ mod tests {
             icon_name: None,
             remote: remote.into(),
             scope,
+            verified: false,
+            monthly_downloads: None,
             installed: None,
         }
     }

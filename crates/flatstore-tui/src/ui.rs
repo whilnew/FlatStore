@@ -430,6 +430,8 @@ mod tests {
                 icon_name: None,
                 remote: "flathub".into(),
                 scope: InstallScope::User,
+                verified: false,
+                monthly_downloads: None,
                 installed: Some(InstalledApp {
                     id: "app.zen_browser.zen".into(),
                     name: "Zen Browser".into(),
