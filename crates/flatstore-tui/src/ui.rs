@@ -533,7 +533,7 @@ fn render_detail(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Length(9),
+            Constraint::Length(5),
             Constraint::Min(6),
         ])
         .split(area);
@@ -586,12 +586,19 @@ fn render_detail(
     let header_inner = header_block.inner(chunks[1]);
     frame.render_widget(header_block, chunks[1]);
 
-    let header_rows = Layout::default()
-        .direction(Direction::Vertical)
+    let (action_label, action_color) = if entry.installed.is_some() {
+        ("Uninstall (Enter)", Color::Yellow)
+    } else {
+        ("Install (Enter)", Color::Green)
+    };
+    let action_btn_width = (action_label.len() as u16 + 4).min(header_inner.width / 2);
+
+    let header_cols_outer = Layout::default()
+        .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(action_btn_width),
             Constraint::Length(1),
-            Constraint::Length(3),
         ])
         .split(header_inner);
 
@@ -602,16 +609,16 @@ fn render_detail(
     };
 
     let text_area = if let Some(path) = icon_path {
-        if header_rows[0].width >= 20 && header_rows[0].height >= 3 {
-            let header_cols = Layout::default()
+        if header_cols_outer[0].width >= 20 && header_cols_outer[0].height >= 3 {
+            let icon_and_text = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Length(8), Constraint::Min(10)])
-                .split(header_rows[0]);
+                .split(header_cols_outer[0]);
             let icon_rect = Rect::new(
-                header_cols[0].x + 1,
-                header_cols[0].y,
-                6.min(header_cols[0].width),
-                3.min(header_cols[0].height),
+                icon_and_text[0].x + 1,
+                icon_and_text[0].y,
+                6.min(icon_and_text[0].width),
+                3.min(icon_and_text[0].height),
             );
             frame_info.should_render_icons = true;
             frame_info.icon_placements.push(IconPlacement {
@@ -621,12 +628,12 @@ fn render_detail(
             if let Some(id) = placeholder_ids.and_then(|m| m.get(&path).copied()) {
                 render_placeholder_cells(frame.buffer_mut(), icon_rect, id);
             }
-            header_cols[1]
+            icon_and_text[1]
         } else {
-            header_rows[0]
+            header_cols_outer[0]
         }
     } else {
-        header_rows[0]
+        header_cols_outer[0]
     };
 
     let header_text = Paragraph::new(vec![
@@ -653,16 +660,6 @@ fn render_detail(
     ]);
     frame.render_widget(header_text, text_area);
 
-    let (action_label, action_color) = if entry.installed.is_some() {
-        ("Uninstall (Enter)", Color::Yellow)
-    } else {
-        ("Install (Enter)", Color::Green)
-    };
-    let action_btn_width = (action_label.len() as u16 + 4).min(header_rows[2].width);
-    let action_cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(action_btn_width), Constraint::Min(0)])
-        .split(header_rows[2]);
     let action_btn = Paragraph::new(Line::from(Span::styled(
         action_label,
         Style::default()
@@ -675,7 +672,7 @@ fn render_detail(
             .borders(Borders::ALL)
             .border_style(Style::default().fg(action_color)),
     );
-    frame.render_widget(action_btn, action_cols[0]);
+    frame.render_widget(action_btn, header_cols_outer[1]);
 
     let mut body_lines: Vec<Line<'_>> = Vec::new();
     push_meta_line(&mut body_lines, "Developer", entry.developer.as_deref());
@@ -1224,5 +1221,11 @@ mod tests {
             discord_col > placement.area.x as usize + placement.area.width as usize,
             "expected Discord shifted right of icon in {kitty_line:?}"
         );
+        // Action button must sit on the right side of the compact header pane (rows 3..8)
+        let header_band: String = txt.lines().skip(3).take(5).collect::<Vec<_>>().join("\n");
+        assert!(header_band.contains("Install (Enter)"), "header:\n{header_band}");
+        let btn_line = txt.lines().nth(5).unwrap();
+        let btn_col = btn_line.find("Install (Enter)").expect("Install button on middle row of header");
+        assert!(btn_col > 60, "expected Install button on right side in {btn_line:?}");
     }
 }
