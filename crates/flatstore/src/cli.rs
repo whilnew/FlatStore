@@ -24,12 +24,15 @@ pub struct Cli {
     pub tui: bool,
 }
 
-/// Resolves whether to launch GUI or TUI based on CLI flags and display env vars.
+/// Resolves whether to launch GUI or TUI based on CLI flags.
+///
+/// Until GUI (`eframe`/`egui`) ships in Phase 3, running without `--gui`
+/// defaults directly to the interactive TUI even under desktop sessions.
 pub fn resolve_mode(
     gui: bool,
     tui: bool,
-    wayland_display: Option<&str>,
-    x11_display: Option<&str>,
+    _wayland_display: Option<&str>,
+    _x11_display: Option<&str>,
 ) -> UiMode {
     if tui {
         return UiMode::Tui;
@@ -37,13 +40,7 @@ pub fn resolve_mode(
     if gui {
         return UiMode::Gui;
     }
-    let has_wayland = wayland_display.is_some_and(|v| !v.is_empty());
-    let has_x11 = x11_display.is_some_and(|v| !v.is_empty());
-    if has_wayland || has_x11 {
-        UiMode::Gui
-    } else {
-        UiMode::Tui
-    }
+    UiMode::Tui
 }
 
 #[cfg(test)]
@@ -59,9 +56,9 @@ mod tests {
         assert_eq!(resolve_mode(true, false, None, None), UiMode::Gui);
         assert_eq!(
             resolve_mode(false, false, Some("wayland-0"), None),
-            UiMode::Gui
+            UiMode::Tui
         );
-        assert_eq!(resolve_mode(false, false, None, Some(":0")), UiMode::Gui);
+        assert_eq!(resolve_mode(false, false, None, Some(":0")), UiMode::Tui);
         assert_eq!(resolve_mode(false, false, Some(""), Some("")), UiMode::Tui);
         assert_eq!(resolve_mode(false, false, None, None), UiMode::Tui);
     }
