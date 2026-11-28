@@ -2,6 +2,7 @@ pub mod appstream;
 pub mod catalog;
 pub mod flatpak_cli;
 pub mod model;
+pub mod overrides;
 pub mod popularity;
 pub mod search;
 pub mod worker;
@@ -17,4 +18,6 @@ pub enum CoreError {
     Xml(#[from] quick_xml::Error),
     #[error("Flatpak command failed: {0}")]
     CommandFailed(String),
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
 }
