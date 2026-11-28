@@ -43,19 +43,37 @@ pub fn in_tmux() -> bool {
     std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
 }
 
-/// Checks whether `tmux` has `allow-passthrough` set to `on` or `all`.
+pub fn tmux_pane_target_args(tmux_pane: Option<&str>) -> Vec<&str> {
+    match tmux_pane.filter(|p| !p.is_empty()) {
+        Some(pane) => vec!["-t", pane],
+        None => Vec::new(),
+    }
+}
+
+pub fn is_passthrough_enabled(output: &str) -> bool {
+    matches!(output.trim(), "on" | "all")
+}
+
+/// Checks whether `tmux` has `allow-passthrough` set to `on` or `all` for the current pane.
 pub fn check_tmux_passthrough() -> bool {
-    let Ok(out) = Command::new("tmux")
-        .args(["show", "-Apv", "allow-passthrough"])
-        .output()
-    else {
+    let pane = std::env::var("TMUX_PANE").ok();
+    let mut cmd = Command::new("tmux");
+    cmd.args(["show", "-Apv"]);
+    cmd.args(tmux_pane_target_args(pane.as_deref()));
+    cmd.arg("allow-passthrough");
+    let Ok(out) = cmd.output() else {
         return false;
     };
-    if !out.status.success() {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    matches!(text.trim(), "on" | "all")
+    out.status.success() && is_passthrough_enabled(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn enable_tmux_pane_passthrough() -> bool {
+    let pane = std::env::var("TMUX_PANE").ok();
+    let mut cmd = Command::new("tmux");
+    cmd.args(["set", "-p"]);
+    cmd.args(tmux_pane_target_args(pane.as_deref()));
+    cmd.args(["allow-passthrough", "on"]);
+    cmd.output().is_ok_and(|o| o.status.success())
 }
 
 /// Determines the active [`KittyMode`] and an optional environment guidance warning.
@@ -64,13 +82,13 @@ pub fn detect_kitty_mode() -> (KittyMode, Option<String>) {
         return (KittyMode::Disabled, None);
     }
     if in_tmux() {
-        if check_tmux_passthrough() {
+        if check_tmux_passthrough() || enable_tmux_pane_passthrough() {
             (KittyMode::TmuxPassthrough, None)
         } else {
             (
                 KittyMode::Disabled,
                 Some(
-                    "Inside tmux with allow-passthrough off — run: tmux set -g allow-passthrough on"
+                    "Inside tmux and failed to enable pane allow-passthrough — run: tmux set -g allow-passthrough on"
                         .to_string(),
                 ),
             )
@@ -459,5 +477,17 @@ mod tests {
         let transmitted2 = renderer.sync(&mut out2, true, &placements).unwrap();
         assert!(!transmitted2);
         assert!(out2.is_empty());
+    }
+
+    #[test]
+    fn builds_tmux_pane_args_and_parses_passthrough_values() {
+        assert_eq!(tmux_pane_target_args(Some("%3")), vec!["-t", "%3"]);
+        assert!(tmux_pane_target_args(None).is_empty());
+        assert!(tmux_pane_target_args(Some("")).is_empty());
+
+        assert!(is_passthrough_enabled("on\n"));
+        assert!(is_passthrough_enabled("all\n"));
+        assert!(!is_passthrough_enabled("off\n"));
+        assert!(!is_passthrough_enabled(""));
     }
 }
