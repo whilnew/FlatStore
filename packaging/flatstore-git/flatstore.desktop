@@ -2,7 +2,7 @@
 Type=Application
 Name=Flat Store
 Comment=Lightweight Flatpak application store and permission manager
-Exec=flatstore
+Exec=flatstore --gui
 Icon=flatstore
 Terminal=true
 Categories=System;PackageManager;
