@@ -81,6 +81,14 @@ Or run the compiled binary directly:
 
 ---
 
+## Roadmap
+
+* [x] **Phase 1 — Core Discovery & TUI:** Local AppStream XML/gzip parsing, Flathub popularity sorting, `List` / `Card Grid` / Kitty `Icon Grid` (direct & `tmux`), and Application Details.
+* [x] **Phase 2 — Lifecycle & Permission Manager (TUI):** Global Sidebar (`m`), sequential Install & Update Queue (`i`) with safe cancellation, `Updates`, `Clean Unused`, app sizes, and lossless 3-state permission overrides (`o`).
+* [ ] **Phase 3 — Native GUI (`eframe` / `egui`):** Lightweight desktop interface sharing `flatstore-core` alongside the existing TUI.
+
+---
+
 ## Workspace Architecture
 
 | Crate | Purpose |
