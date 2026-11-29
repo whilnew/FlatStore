@@ -24,15 +24,17 @@ pub struct Cli {
     pub tui: bool,
 }
 
-/// Resolves whether to launch GUI or TUI based on CLI flags.
+/// Resolves whether to launch GUI or TUI based on CLI flags, GUI availability, and display env.
 ///
-/// Until GUI (`eframe`/`egui`) ships in Phase 3, running without `--gui`
-/// defaults directly to the interactive TUI even under desktop sessions.
+/// - `--tui` always selects TUI.
+/// - `--gui` strictly forces GUI (never falls back to TUI; errors if GUI cannot start).
+/// - No flags: uses GUI when available and a graphical display is present, else falls back to TUI.
 pub fn resolve_mode(
     gui: bool,
     tui: bool,
-    _wayland_display: Option<&str>,
-    _x11_display: Option<&str>,
+    gui_available: bool,
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
 ) -> UiMode {
     if tui {
         return UiMode::Tui;
@@ -40,7 +42,13 @@ pub fn resolve_mode(
     if gui {
         return UiMode::Gui;
     }
-    UiMode::Tui
+    let has_wayland = wayland_display.is_some_and(|v| !v.is_empty());
+    let has_x11 = x11_display.is_some_and(|v| !v.is_empty());
+    if gui_available && (has_wayland || has_x11) {
+        UiMode::Gui
+    } else {
+        UiMode::Tui
+    }
 }
 
 #[cfg(test)]
@@ -50,17 +58,33 @@ mod tests {
     #[test]
     fn resolves_flags_and_display_environment() {
         assert_eq!(
-            resolve_mode(false, true, Some("wayland-0"), Some(":0")),
+            resolve_mode(false, true, true, Some("wayland-0"), Some(":0")),
             UiMode::Tui
         );
-        assert_eq!(resolve_mode(true, false, None, None), UiMode::Gui);
+        // --gui strictly forces Gui even with no display or unavailable GUI
+        assert_eq!(resolve_mode(true, false, false, None, None), UiMode::Gui);
         assert_eq!(
-            resolve_mode(false, false, Some("wayland-0"), None),
+            resolve_mode(true, false, true, None, None),
+            UiMode::Gui
+        );
+        // No flags: uses GUI only if gui_available && display exists, else falls back to TUI
+        assert_eq!(
+            resolve_mode(false, false, false, Some("wayland-0"), None),
             UiMode::Tui
         );
-        assert_eq!(resolve_mode(false, false, None, Some(":0")), UiMode::Tui);
-        assert_eq!(resolve_mode(false, false, Some(""), Some("")), UiMode::Tui);
-        assert_eq!(resolve_mode(false, false, None, None), UiMode::Tui);
+        assert_eq!(
+            resolve_mode(false, false, true, Some("wayland-0"), None),
+            UiMode::Gui
+        );
+        assert_eq!(
+            resolve_mode(false, false, true, None, Some(":0")),
+            UiMode::Gui
+        );
+        assert_eq!(
+            resolve_mode(false, false, true, Some(""), Some("")),
+            UiMode::Tui
+        );
+        assert_eq!(resolve_mode(false, false, true, None, None), UiMode::Tui);
     }
 
     #[test]
