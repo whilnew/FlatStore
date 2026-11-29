@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>Version:</strong> <code>0.0.1a</code> · <strong>Status:</strong> Still in development · <strong>License:</strong> GNU GPL v2 (or later) · <strong>Author:</strong> Whilnew
+  <strong>Version:</strong> <code>v0.0.1a</code> · <strong>Status:</strong> Still in development · <strong>License:</strong> GNU GPL v2 (or later) · <strong>Author:</strong> Whilnew
 </p>
 
 ---
