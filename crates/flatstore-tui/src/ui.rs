@@ -1034,6 +1034,7 @@ fn render_queue_modal(
         .split(inner);
 
     // 1. Installing (Active / Latest task)
+    let selected_id = app.queue_selected_task_id();
     let installing_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
@@ -1045,13 +1046,14 @@ fn render_queue_modal(
             frame,
             installing_inner,
             active,
+            selected_id == Some(active.task_id),
             app.kitty_supported(),
             placeholder_ids,
             frame_info,
         );
     } else {
         let idle = Paragraph::new(Line::from(Span::styled(
-            "Idle — press Enter on any app Detail to Install / Uninstall.",
+            "Idle — press Enter on any app Detail to Install.",
             Style::default().fg(Color::DarkGray),
         )));
         frame.render_widget(idle, installing_inner);
@@ -1085,6 +1087,7 @@ fn render_queue_modal(
                 frame,
                 card_rect,
                 item,
+                selected_id == Some(item.task_id),
                 app.kitty_supported(),
                 placeholder_ids,
                 frame_info,
@@ -1094,7 +1097,7 @@ fn render_queue_modal(
 
     // 3. Footer hint
     let hint = Paragraph::new(Line::from(Span::styled(
-        "j/k: Scroll Queue   c: Clear Finished   i/Esc: Close",
+        "j/k/g/G: Select   x: Cancel Task   c: Clear Finished   i/Esc: Close",
         Style::default().fg(Color::DarkGray),
     )));
     frame.render_widget(hint, chunks[2]);
@@ -1104,6 +1107,7 @@ fn render_queue_card(
     frame: &mut Frame<'_>,
     area: Rect,
     item: &TaskQueueItem,
+    is_selected: bool,
     kitty_supported: bool,
     placeholder_ids: Option<&HashMap<PathBuf, u8>>,
     frame_info: &mut RenderFrameInfo,
@@ -1112,16 +1116,24 @@ fn render_queue_card(
         return;
     }
 
-    let (border_color, state_tag, tag_color) = match item.status {
+    let (status_color, state_tag, tag_color) = match item.status {
         TaskStatus::Running => (Color::Yellow, "Running", Color::Yellow),
         TaskStatus::Queued => (Color::DarkGray, "Queued", Color::Cyan),
         TaskStatus::Succeeded => (Color::Green, "Done", Color::Green),
         TaskStatus::Failed => (Color::Red, "Failed", Color::Red),
+        TaskStatus::Cancelled => (Color::DarkGray, "Cancelled", Color::Red),
+    };
+    let border_style = if is_selected {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(status_color)
     };
 
     let card_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color));
+        .border_style(border_style);
     let inner = card_block.inner(area);
     frame.render_widget(card_block, area);
 
@@ -1206,6 +1218,7 @@ fn render_queue_card(
     let bar_label = match (item.status, item.percent) {
         (TaskStatus::Queued, _) => "Queued".to_string(),
         (TaskStatus::Succeeded, _) => "100%".to_string(),
+        (TaskStatus::Cancelled, _) => "Cancelled".to_string(),
         (TaskStatus::Failed, Some(p)) => format!("Failed ({p}%)"),
         (TaskStatus::Failed, None) => "Failed".to_string(),
         (TaskStatus::Running, Some(p)) => format!("{p}%"),
@@ -1214,7 +1227,7 @@ fn render_queue_card(
     let gauge = Gauge::default()
         .gauge_style(
             Style::default()
-                .fg(border_color)
+                .fg(status_color)
                 .bg(Color::DarkGray),
         )
         .ratio(ratio)
@@ -1479,6 +1492,12 @@ fn render_detail(
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
+        AppLifecycleState::Cancelling => Span::styled(
+            " [Cancelling...] ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
         AppLifecycleState::Uninstalling => Span::styled(
             " [Uninstalling...] ",
             Style::default()
@@ -1499,8 +1518,8 @@ fn render_detail(
 
     let (action_label, action_color) = match ctx.lifecycle_state {
         AppLifecycleState::NotInstalled => ("Install (Enter)", Color::Green),
-        AppLifecycleState::Installing => ("Installing", Color::DarkGray),
-        AppLifecycleState::Queued => ("Queued", Color::DarkGray),
+        AppLifecycleState::Installing | AppLifecycleState::Queued => ("Cancel (Enter)", Color::Red),
+        AppLifecycleState::Cancelling => ("Cancelling...", Color::DarkGray),
         AppLifecycleState::Uninstalling => ("Uninstalling...", Color::DarkGray),
         AppLifecycleState::Installed => ("Uninstall (Enter)", Color::Yellow),
     };
@@ -2535,7 +2554,7 @@ mod tests {
         terminal.draw(|f| { let _ = render(f, &mut app); }).unwrap();
         let txt = buffer_text(&terminal);
         assert!(txt.contains("[Installing...]"), "detail:\n{txt}");
-        assert!(txt.contains("Installing"), "detail:\n{txt}");
+        assert!(txt.contains("Cancel (Enter)"), "detail:\n{txt}");
         assert!(!txt.contains("Install (Enter)"), "detail must disable Install button:\n{txt}");
     }
 }

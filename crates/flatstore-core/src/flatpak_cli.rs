@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::model::{
     InstallScope, InstalledApp, LifecycleOp, OverrideChange, PendingUpdate, PermissionReport,
@@ -504,7 +506,20 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
 }
 
 /// Executes a Flatpak lifecycle command while streaming `\r`/`\n` progress updates.
-pub fn run_lifecycle_op<F>(op: &LifecycleOp, mut on_progress: F) -> Result<(), CoreError>
+pub fn run_lifecycle_op<F>(op: &LifecycleOp, on_progress: F) -> Result<(), CoreError>
+where
+    F: FnMut(&str, Option<u8>),
+{
+    let never_cancel = AtomicBool::new(false);
+    run_lifecycle_op_cancellable(op, &never_cancel, on_progress)
+}
+
+/// Executes a Flatpak lifecycle command, aborting gracefully with `SIGINT` when `cancel_flag` is set.
+pub fn run_lifecycle_op_cancellable<F>(
+    op: &LifecycleOp,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<(), CoreError>
 where
     F: FnMut(&str, Option<u8>),
 {
@@ -523,13 +538,35 @@ where
     drop(tx);
 
     let mut recent_lines: Vec<String> = Vec::new();
-    while let Ok(line) = rx.recv() {
-        let pct = parse_progress_percent(&line);
-        on_progress(&line, pct);
-        if recent_lines.len() >= 8 {
-            recent_lines.remove(0);
+    let mut sent_sigint_at: Option<Instant> = None;
+    let mut sent_sigterm = false;
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(60)) {
+            Ok(line) => {
+                let pct = parse_progress_percent(&line);
+                on_progress(&line, pct);
+                if recent_lines.len() >= 8 {
+                    recent_lines.remove(0);
+                }
+                recent_lines.push(line);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        recent_lines.push(line);
+
+        if cancel_flag.load(Ordering::Acquire) {
+            let pid = child.id().to_string();
+            if sent_sigint_at.is_none() {
+                let _ = Command::new("kill").args(["-INT", &pid]).status();
+                sent_sigint_at = Some(Instant::now());
+            } else if !sent_sigterm
+                && sent_sigint_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                let _ = Command::new("kill").args(["-TERM", &pid]).status();
+                sent_sigterm = true;
+            }
+        }
     }
 
     if let Some(h) = t_out {
@@ -540,6 +577,9 @@ where
     }
 
     let status = child.wait()?;
+    if cancel_flag.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if !status.success() {
         let detail = recent_lines
             .last()

@@ -1,13 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::appstream::{default_roots, load_appstream_catalog};
 use crate::catalog::merge_catalog;
 use crate::flatpak_cli::{
     inspect_permissions, list_installed_apps, list_remote_sizes, list_remotes, list_updates,
-    preview_unused, run_lifecycle_op, save_and_inspect_permissions,
+    preview_unused, run_lifecycle_op, run_lifecycle_op_cancellable, save_and_inspect_permissions,
 };
 use crate::model::{
     AppEntry, InstallScope, LifecycleOp, OverrideChange, PendingUpdate, PermissionReport,
@@ -33,6 +33,9 @@ pub enum WorkerCommand {
     EnqueueOp {
         task_id: u64,
         op: LifecycleOp,
+    },
+    CancelOp {
+        task_id: u64,
     },
     SaveOverrides {
         app_id: String,
@@ -72,6 +75,10 @@ pub enum WorkerEvent {
     OpFinished {
         task_id: u64,
         ok: bool,
+        summary: String,
+    },
+    OpCancelled {
+        task_id: u64,
         summary: String,
     },
     OverridesSaved {
@@ -117,6 +124,14 @@ pub trait CatalogBackend: Send + Sync + 'static {
         _on_progress: &mut dyn FnMut(&str, Option<u8>),
     ) -> Result<(), String> {
         Ok(())
+    }
+    fn run_lifecycle_op_cancellable(
+        &self,
+        op: &LifecycleOp,
+        _cancel_flag: &AtomicBool,
+        on_progress: &mut dyn FnMut(&str, Option<u8>),
+    ) -> Result<(), String> {
+        self.run_lifecycle_op(op, on_progress)
     }
 }
 
@@ -227,6 +242,22 @@ impl CatalogBackend for SystemBackend {
     ) -> Result<(), String> {
         run_lifecycle_op(op, on_progress).map_err(|e| e.to_string())
     }
+
+    fn run_lifecycle_op_cancellable(
+        &self,
+        op: &LifecycleOp,
+        cancel_flag: &AtomicBool,
+        on_progress: &mut dyn FnMut(&str, Option<u8>),
+    ) -> Result<(), String> {
+        run_lifecycle_op_cancellable(op, cancel_flag, on_progress).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled_ids: HashSet<u64>,
+    active_task_id: Option<u64>,
+    active_flag: Option<Arc<AtomicBool>>,
 }
 
 enum OpsCommand {
@@ -240,6 +271,7 @@ pub struct WorkerHandle {
     ops_tx: mpsc::Sender<OpsCommand>,
     rx: mpsc::Receiver<WorkerEvent>,
     shutdown_flag: Arc<AtomicBool>,
+    cancel_state: Arc<Mutex<CancelState>>,
     query_join: Option<JoinHandle<()>>,
     ops_join: Option<JoinHandle<()>>,
 }
@@ -322,7 +354,7 @@ impl WorkerHandle {
                                 result,
                             });
                         }
-                        WorkerCommand::EnqueueOp { .. } => {}
+                        WorkerCommand::EnqueueOp { .. } | WorkerCommand::CancelOp { .. } => {}
                         WorkerCommand::Shutdown => break,
                     }
                 }
@@ -334,6 +366,8 @@ impl WorkerHandle {
         let ops_query_tx = query_tx.clone();
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let ops_shutdown = Arc::clone(&shutdown_flag);
+        let cancel_state = Arc::new(Mutex::new(CancelState::default()));
+        let ops_cancel_state = Arc::clone(&cancel_state);
         let ops_join = thread::Builder::new()
             .name("flatstore-ops".into())
             .spawn(move || {
@@ -344,6 +378,23 @@ impl WorkerHandle {
                     match cmd {
                         OpsCommand::Shutdown => break,
                         OpsCommand::Run { task_id, op } => {
+                            let label = op.short_label();
+                            let task_cancel_flag = {
+                                let mut guard = ops_cancel_state.lock().unwrap();
+                                if guard.cancelled_ids.remove(&task_id) {
+                                    drop(guard);
+                                    let _ = ops_evt_tx.send(WorkerEvent::OpCancelled {
+                                        task_id,
+                                        summary: format!("{label} cancelled"),
+                                    });
+                                    continue;
+                                }
+                                let flag = Arc::new(AtomicBool::new(false));
+                                guard.active_task_id = Some(task_id);
+                                guard.active_flag = Some(Arc::clone(&flag));
+                                flag
+                            };
+
                             let _ = ops_evt_tx.send(WorkerEvent::OpStarted { task_id });
                             let mut emit_progress = |line: &str, percent: Option<u8>| {
                                 let _ = ops_evt_tx.send(WorkerEvent::OpProgress {
@@ -352,8 +403,28 @@ impl WorkerHandle {
                                     percent,
                                 });
                             };
-                            let label = op.short_label();
-                            match ops_backend.run_lifecycle_op(&op, &mut emit_progress) {
+                            let run_res = ops_backend.run_lifecycle_op_cancellable(
+                                &op,
+                                &task_cancel_flag,
+                                &mut emit_progress,
+                            );
+
+                            {
+                                let mut guard = ops_cancel_state.lock().unwrap();
+                                guard.active_task_id = None;
+                                guard.active_flag = None;
+                                guard.cancelled_ids.remove(&task_id);
+                            }
+
+                            if task_cancel_flag.load(Ordering::Acquire) {
+                                let _ = ops_evt_tx.send(WorkerEvent::OpCancelled {
+                                    task_id,
+                                    summary: format!("{label} cancelled"),
+                                });
+                                continue;
+                            }
+
+                            match run_res {
                                 Ok(()) => {
                                     let _ = ops_evt_tx.send(WorkerEvent::OpFinished {
                                         task_id,
@@ -383,6 +454,7 @@ impl WorkerHandle {
             ops_tx,
             rx: evt_rx,
             shutdown_flag,
+            cancel_state,
             query_join: Some(query_join),
             ops_join: Some(ops_join),
         }
@@ -395,6 +467,17 @@ impl WorkerHandle {
                 .ops_tx
                 .send(OpsCommand::Run { task_id, op })
                 .map_err(|e| CoreError::CommandFailed(format!("ops channel closed: {e}"))),
+            WorkerCommand::CancelOp { task_id } => {
+                let mut guard = self.cancel_state.lock().unwrap();
+                if guard.active_task_id == Some(task_id) {
+                    if let Some(flag) = &guard.active_flag {
+                        flag.store(true, Ordering::Release);
+                    }
+                } else {
+                    guard.cancelled_ids.insert(task_id);
+                }
+                Ok(())
+            }
             WorkerCommand::Shutdown => {
                 let _ = self.ops_tx.send(OpsCommand::Shutdown);
                 let _ = self.query_tx.send(WorkerCommand::Shutdown);
@@ -808,6 +891,83 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_cancels_running_and_queued_ops() {
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let started_tx = Mutex::new(Some(started_tx));
+
+        struct CancellableBackend {
+            started_tx: Mutex<Option<mpsc::Sender<()>>>,
+        }
+
+        impl CatalogBackend for CancellableBackend {
+            fn load_catalog(&self) -> CatalogLoadResult {
+                Ok((vec![], vec![], vec![]))
+            }
+            fn inspect_permissions(
+                &self,
+                _app_id: &str,
+                _scope: InstallScope,
+                _is_installed: bool,
+            ) -> Result<PermissionReport, String> {
+                unreachable!()
+            }
+            fn run_lifecycle_op_cancellable(
+                &self,
+                _op: &LifecycleOp,
+                cancel_flag: &AtomicBool,
+                _on_progress: &mut dyn FnMut(&str, Option<u8>),
+            ) -> Result<(), String> {
+                if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                while !cancel_flag.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Ok(())
+            }
+        }
+
+        let handle = WorkerHandle::spawn_with_backend(Box::new(CancellableBackend { started_tx }));
+        handle
+            .send(WorkerCommand::EnqueueOp {
+                task_id: 1,
+                op: LifecycleOp::Install {
+                    app_id: "org.example.One".into(),
+                    remote: "flathub".into(),
+                    scope: InstallScope::System,
+                },
+            })
+            .unwrap();
+        handle
+            .send(WorkerCommand::EnqueueOp {
+                task_id: 2,
+                op: LifecycleOp::Install {
+                    app_id: "org.example.Two".into(),
+                    remote: "flathub".into(),
+                    scope: InstallScope::System,
+                },
+            })
+            .unwrap();
+
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Cancel queued task #2 first, then active task #1
+        handle.send(WorkerCommand::CancelOp { task_id: 2 }).unwrap();
+        handle.send(WorkerCommand::CancelOp { task_id: 1 }).unwrap();
+
+        let mut cancelled_ids = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && cancelled_ids.len() < 2 {
+            if let Ok(WorkerEvent::OpCancelled { task_id, .. }) =
+                handle.receiver().recv_timeout(Duration::from_millis(200))
+            {
+                cancelled_ids.push(task_id);
+            }
+        }
+        assert_eq!(cancelled_ids, vec![1, 2]);
         handle.shutdown();
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -67,6 +68,7 @@ pub enum TaskStatus {
     Running,
     Succeeded,
     Failed,
+    Cancelled,
 }
 
 /// Effective per-app installation/action state derived from catalog + active queues.
@@ -75,6 +77,7 @@ pub enum AppLifecycleState {
     NotInstalled,
     Queued,
     Installing,
+    Cancelling,
     Uninstalling,
     Installed,
 }
@@ -212,8 +215,10 @@ pub struct TuiApp {
     next_task_id: u64,
     tasks: Vec<TaskQueueItem>,
     background_tasks: Vec<BackgroundTask>,
+    cancelling_tasks: HashSet<u64>,
     queue_modal_open: bool,
     queue_scroll: usize,
+    queue_cursor: usize,
     confirm_modal: Option<ConfirmModal>,
     overrides_modal: Option<OverridesModal>,
     pending_commands: Vec<WorkerCommand>,
@@ -275,8 +280,10 @@ impl TuiApp {
             next_task_id: 1,
             tasks: Vec::new(),
             background_tasks: Vec::new(),
+            cancelling_tasks: HashSet::new(),
             queue_modal_open: false,
             queue_scroll: 0,
+            queue_cursor: 0,
             confirm_modal: None,
             overrides_modal: None,
             pending_commands: Vec::new(),
@@ -424,6 +431,24 @@ impl TuiApp {
         self.queue_scroll
     }
 
+    /// Returns the `task_id` currently highlighted inside the Task Queue modal.
+    pub fn queue_selected_task_id(&self) -> Option<u64> {
+        let active = self.active_task();
+        let offset = usize::from(active.is_some());
+        if let Some(act) = active {
+            if self.queue_cursor == 0 {
+                return Some(act.task_id);
+            }
+        }
+        self.queued_tasks()
+            .get(self.queue_cursor.saturating_sub(offset))
+            .map(|t| t.task_id)
+    }
+
+    fn queue_item_count(&self) -> usize {
+        usize::from(self.active_task().is_some()) + self.queued_tasks().len()
+    }
+
     pub fn sidebar_open(&self) -> bool {
         self.sidebar_open
     }
@@ -478,10 +503,12 @@ impl TuiApp {
             .iter()
             .find(|t| t.status == TaskStatus::Running)
             .or_else(|| {
-                self.tasks
-                    .iter()
-                    .rev()
-                    .find(|t| matches!(t.status, TaskStatus::Succeeded | TaskStatus::Failed))
+                self.tasks.iter().rev().find(|t| {
+                    matches!(
+                        t.status,
+                        TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Cancelled
+                    )
+                })
             })
     }
 
@@ -533,6 +560,9 @@ impl TuiApp {
                     LifecycleOp::Install { .. } | LifecycleOp::UpdateRef { .. }
                 )
         }) {
+            if self.cancelling_tasks.contains(&task.task_id) {
+                return AppLifecycleState::Cancelling;
+            }
             return match task.status {
                 TaskStatus::Running => AppLifecycleState::Installing,
                 TaskStatus::Queued => AppLifecycleState::Queued,
@@ -544,6 +574,18 @@ impl TuiApp {
         } else {
             AppLifecycleState::NotInstalled
         }
+    }
+
+    fn cancel_task(&mut self, task_id: u64) -> Option<WorkerCommand> {
+        let item = self.tasks.iter_mut().find(|t| {
+            t.task_id == task_id && matches!(t.status, TaskStatus::Queued | TaskStatus::Running)
+        })?;
+        if !self.cancelling_tasks.insert(task_id) {
+            return None;
+        }
+        item.status_line = "Cancelling...".into();
+        self.status_message = format!("Cancelling {}...", item.title);
+        Some(WorkerCommand::CancelOp { task_id })
     }
 
     pub fn drain_worker_commands(&mut self) -> Vec<WorkerCommand> {
@@ -604,18 +646,31 @@ impl TuiApp {
         scopes
     }
 
-    fn open_detail_confirm_modal(&mut self, key: &AppKey) {
-        let Some(entry) = self.find_by_key(key).cloned() else {
-            return;
-        };
+    fn open_detail_confirm_or_cancel(&mut self, key: &AppKey) -> Option<WorkerCommand> {
+        let entry = self.find_by_key(key)?.clone();
         match self.app_lifecycle_state(&entry) {
             AppLifecycleState::Installing | AppLifecycleState::Queued => {
-                self.status_message = format!("{} is already in the install queue.", entry.name);
-                return;
+                let task_id = self
+                    .tasks
+                    .iter()
+                    .find(|t| {
+                        matches!(t.status, TaskStatus::Queued | TaskStatus::Running)
+                            && t.op.target_app_id() == Some(entry.id.as_str())
+                            && matches!(
+                                t.op,
+                                LifecycleOp::Install { .. } | LifecycleOp::UpdateRef { .. }
+                            )
+                    })?
+                    .task_id;
+                return self.cancel_task(task_id);
+            }
+            AppLifecycleState::Cancelling => {
+                self.status_message = format!("Cancelling {}...", entry.name);
+                return None;
             }
             AppLifecycleState::Uninstalling => {
                 self.status_message = format!("Already uninstalling {}...", entry.name);
-                return;
+                return None;
             }
             AppLifecycleState::NotInstalled | AppLifecycleState::Installed => {}
         }
@@ -641,6 +696,7 @@ impl TuiApp {
                 scope_idx,
             });
         }
+        None
     }
 
     /// Applies an event emitted by the background worker.
@@ -836,6 +892,19 @@ impl TuiApp {
                 self.clamp_queue_scroll();
                 self.status_message = summary;
             }
+            WorkerEvent::OpCancelled { task_id, summary } => {
+                self.cancelling_tasks.remove(&task_id);
+                if let Some(pos) = self.tasks.iter().position(|t| t.task_id == task_id) {
+                    if self.tasks[pos].status == TaskStatus::Queued {
+                        self.tasks.remove(pos);
+                    } else {
+                        self.tasks[pos].status = TaskStatus::Cancelled;
+                        self.tasks[pos].status_line = summary.clone();
+                    }
+                }
+                self.clamp_queue_scroll();
+                self.status_message = summary;
+            }
             WorkerEvent::UpdatesLoaded(res) => {
                 self.updates_loading = false;
                 match res {
@@ -931,8 +1000,7 @@ impl TuiApp {
         }
 
         if self.queue_modal_open {
-            self.handle_queue_modal_key(key);
-            return None;
+            return self.handle_queue_modal_key(key);
         }
 
         let in_search = matches!(self.view, View::Browse) && self.search_focused;
@@ -940,6 +1008,7 @@ impl TuiApp {
             if matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I')) {
                 self.queue_modal_open = true;
                 self.queue_scroll = 0;
+                self.queue_cursor = 0;
                 return None;
             }
             if matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) {
@@ -968,10 +1037,7 @@ impl TuiApp {
                     self.view = View::Browse;
                     None
                 }
-                KeyCode::Enter => {
-                    self.open_detail_confirm_modal(&detail_key);
-                    None
-                }
+                KeyCode::Enter => self.open_detail_confirm_or_cancel(&detail_key),
                 KeyCode::Char('o') | KeyCode::Char('O') => {
                     self.open_overrides_modal(&detail_key, &permissions);
                     None
@@ -1104,8 +1170,10 @@ impl TuiApp {
     }
 
     fn clamp_queue_scroll(&mut self) {
-        let len = self.queued_tasks().len();
-        self.queue_scroll = self.queue_scroll.min(len.saturating_sub(1));
+        let qlen = self.queued_tasks().len();
+        self.queue_scroll = self.queue_scroll.min(qlen.saturating_sub(1));
+        let total = self.queue_item_count();
+        self.queue_cursor = self.queue_cursor.min(total.saturating_sub(1));
     }
 
     fn handle_updates_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
@@ -1389,26 +1457,57 @@ impl TuiApp {
         }
     }
 
-    fn handle_queue_modal_key(&mut self, key: KeyEvent) {
-        let queued_len = self.queued_tasks().len();
+    fn handle_queue_modal_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
+        let total = self.queue_item_count();
+        let active_offset = usize::from(self.active_task().is_some());
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('i') | KeyCode::Char('I') => {
                 self.queue_modal_open = false;
+                None
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                if self.queue_scroll + 1 < queued_len {
-                    self.queue_scroll += 1;
+                if self.queue_cursor + 1 < total {
+                    self.queue_cursor += 1;
+                    if self.queue_cursor >= active_offset + self.queue_scroll + 2 {
+                        self.queue_scroll = (self.queue_cursor - active_offset).saturating_sub(1);
+                    }
                 }
+                None
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.queue_scroll = self.queue_scroll.saturating_sub(1);
+                self.queue_cursor = self.queue_cursor.saturating_sub(1);
+                if self.queue_cursor >= active_offset {
+                    let q_idx = self.queue_cursor - active_offset;
+                    self.queue_scroll = self.queue_scroll.min(q_idx);
+                } else {
+                    self.queue_scroll = 0;
+                }
+                None
+            }
+            KeyCode::Char('g') => {
+                self.queue_cursor = 0;
+                self.queue_scroll = 0;
+                None
+            }
+            KeyCode::Char('G') => {
+                if total > 0 {
+                    self.queue_cursor = total - 1;
+                    self.queue_scroll = self.queued_tasks().len().saturating_sub(1);
+                }
+                None
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                let id = self.queue_selected_task_id()?;
+                self.cancel_task(id)
             }
             KeyCode::Char('c') => {
                 self.tasks
                     .retain(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Running));
                 self.queue_scroll = 0;
+                self.queue_cursor = 0;
+                None
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -2502,23 +2601,36 @@ mod tests {
         app.handle_key(key(KeyCode::Char('i'))); // Close queue modal quickly
         assert!(!app.queue_modal_open());
 
-        // Still on GIMP Detail: state is Queued -> pressing Enter again does NOT open Confirm or re-enqueue!
+        // Still on GIMP Detail: state is Queued -> pressing Enter cancels task #1 (no duplicate enqueue!)
         assert_eq!(
             app.app_lifecycle_state(app.find_by_key(&apps[1].key()).unwrap()),
             AppLifecycleState::Queued
         );
-        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
-        assert!(app.confirm_modal().is_none());
-        assert_eq!(app.queued_tasks().len(), 1);
+        let cancel_q = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(cancel_q, Some(WorkerCommand::CancelOp { task_id: 1 }));
+        assert_eq!(
+            app.app_lifecycle_state(app.find_by_key(&apps[1].key()).unwrap()),
+            AppLifecycleState::Cancelling
+        );
+        app.apply_worker_event(WorkerEvent::OpCancelled {
+            task_id: 1,
+            summary: "Install (sys) cancelled".into(),
+        });
+        assert_eq!(
+            app.app_lifecycle_state(app.find_by_key(&apps[1].key()).unwrap()),
+            AppLifecycleState::NotInstalled
+        );
 
-        // Start task 1 -> state becomes Installing
-        app.apply_worker_event(WorkerEvent::OpStarted { task_id: 1 });
+        // Re-install GIMP as task #2 and start it -> state becomes Installing
+        app.handle_key(key(KeyCode::Enter)); // Confirm
+        let cmd_re = app.handle_key(key(KeyCode::Enter)); // Enqueue #2
+        assert!(matches!(cmd_re, Some(WorkerCommand::EnqueueOp { task_id: 2, .. })));
+        app.handle_key(key(KeyCode::Char('i'))); // Close queue modal
+        app.apply_worker_event(WorkerEvent::OpStarted { task_id: 2 });
         assert_eq!(
             app.app_lifecycle_state(app.find_by_key(&apps[1].key()).unwrap()),
             AppLifecycleState::Installing
         );
-        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
-        assert!(app.confirm_modal().is_none());
 
         // Exit to Browse, open Quad (another uninstalled app) -> still NotInstalled and CAN be installed!
         app.handle_key(key(KeyCode::Esc));
@@ -2531,15 +2643,29 @@ mod tests {
         app.handle_key(key(KeyCode::Enter)); // Detail Quad
         app.handle_key(key(KeyCode::Enter)); // Confirm Quad
         assert!(app.confirm_modal().is_some());
-        let cmd2 = app.handle_key(key(KeyCode::Enter));
-        assert!(matches!(cmd2, Some(WorkerCommand::EnqueueOp { task_id: 2, .. })));
+        let cmd3 = app.handle_key(key(KeyCode::Enter)); // Enqueue #3 (Quad)
+        assert!(matches!(cmd3, Some(WorkerCommand::EnqueueOp { task_id: 3, .. })));
+
+        // Inside Install & Task Queue modal: navigate j/k and press x on Quad (#3) to cancel it!
+        assert_eq!(app.queue_selected_task_id(), Some(2));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.queue_selected_task_id(), Some(3));
+        let cancel_x = app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(cancel_x, Some(WorkerCommand::CancelOp { task_id: 3 }));
+        app.apply_worker_event(WorkerEvent::OpCancelled {
+            task_id: 3,
+            summary: "Install (sys) cancelled".into(),
+        });
+        assert!(app.queued_tasks().is_empty());
         app.handle_key(key(KeyCode::Char('i'))); // Close queue modal
 
-        // Re-open GIMP Detail -> STILL Installing (preserved across navigation)!
+        // Re-open GIMP Detail -> STILL Installing (#2), and pressing Enter sends CancelOp(2)!
         app.handle_key(key(KeyCode::Esc));
         app.handle_key(key(KeyCode::Char('k')));
         app.handle_key(key(KeyCode::Enter));
-        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
-        assert!(app.confirm_modal().is_none());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(WorkerCommand::CancelOp { task_id: 2 })
+        );
     }
 }
