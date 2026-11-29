@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2021"
 authors = ["Phạm Minh Duy <whilnew>"]
-license = "MIT"
+license = "GPL-2.0-or-later"
 
 [workspace.dependencies]
 quick-xml = "0.36"
