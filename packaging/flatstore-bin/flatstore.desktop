@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Flat Store
+Comment=Lightweight Flatpak application store and permission manager
+Exec=flatstore
+Icon=flatstore
+Terminal=true
+Categories=System;PackageManager;
+Keywords=flatpak;store;package;manager;

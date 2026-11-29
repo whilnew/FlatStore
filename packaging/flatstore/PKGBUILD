@@ -1,0 +1,43 @@
+# Maintainer: Whilnew <https://github.com/whilnew>
+pkgname=flatstore
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight Flatpak application store and permission manager"
+arch=('x86_64' 'aarch64')
+url="https://github.com/whilnew/flatstore"
+license=('GPL-2.0-or-later')
+depends=('flatpak' 'gcc-libs' 'glibc')
+makedepends=('cargo')
+conflicts=('flatstore-git' 'flatstore-bin')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Run `updpkgsums` after publishing the GitHub tag v0.1.0
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 "target/release/flatstore" "$pkgdir/usr/bin/flatstore"
+  install -Dm644 "media/icon.png" "$pkgdir/usr/share/pixmaps/flatstore.png"
+  install -Dm644 "packaging/flatstore/flatstore.desktop" "$pkgdir/usr/share/applications/flatstore.desktop"
+  install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

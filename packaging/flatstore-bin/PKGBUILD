@@ -1,0 +1,25 @@
+# Maintainer: Whilnew <https://github.com/whilnew>
+pkgname=flatstore-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight Flatpak application store and permission manager (prebuilt binary)"
+arch=('x86_64')
+url="https://github.com/whilnew/flatstore"
+license=('GPL-2.0-or-later')
+depends=('flatpak' 'gcc-libs' 'glibc')
+provides=('flatstore')
+conflicts=('flatstore' 'flatstore-git')
+# Update the asset filename below to match your GitHub Release archive, then run `updpkgsums`.
+source=("flatstore.desktop")
+source_x86_64=("$pkgname-$pkgver-$CARCH.tar.gz::$url/releases/download/v$pkgver/flatstore-v$pkgver-$CARCH-unknown-linux-gnu.tar.gz")
+sha256sums=('SKIP')
+sha256sums_x86_64=('SKIP')
+
+package() {
+  install -Dm755 "$srcdir/flatstore" "$pkgdir/usr/bin/flatstore"
+  install -Dm644 "$srcdir/flatstore.desktop" "$pkgdir/usr/share/applications/flatstore.desktop"
+  # Uncomment if your release tarball also bundles icon, README, and LICENSE:
+  # install -Dm644 "$srcdir/icon.png" "$pkgdir/usr/share/pixmaps/flatstore.png"
+  # install -Dm644 "$srcdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  # install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

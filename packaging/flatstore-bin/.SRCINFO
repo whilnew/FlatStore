@@ -1,0 +1,19 @@
+pkgbase = flatstore-bin
+	pkgdesc = Lightweight Flatpak application store and permission manager (prebuilt binary)
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/whilnew/flatstore
+	arch = x86_64
+	license = GPL-2.0-or-later
+	depends = flatpak
+	depends = gcc-libs
+	depends = glibc
+	provides = flatstore
+	conflicts = flatstore
+	conflicts = flatstore-git
+	source = flatstore.desktop
+	sha256sums = SKIP
+	source_x86_64 = flatstore-bin-0.1.0-x86_64.tar.gz::https://github.com/whilnew/flatstore/releases/download/v0.1.0/flatstore-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums_x86_64 = SKIP
+
+pkgname = flatstore-bin
