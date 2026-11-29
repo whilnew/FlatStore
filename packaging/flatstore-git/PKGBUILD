@@ -1,0 +1,48 @@
+# Maintainer: Whilnew <https://github.com/whilnew>
+pkgname=flatstore-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="Lightweight Flatpak application store and permission manager"
+arch=('x86_64' 'aarch64')
+url="https://github.com/whilnew/flatstore"
+license=('GPL-2.0-or-later')
+depends=('flatpak' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'git')
+provides=('flatstore')
+conflicts=('flatstore')
+source=("$pkgname::git+https://github.com/whilnew/flatstore.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 "target/release/flatstore" "$pkgdir/usr/bin/flatstore"
+  install -Dm644 "media/icon.png" "$pkgdir/usr/share/pixmaps/flatstore.png"
+  install -Dm644 "packaging/flatstore-git/flatstore.desktop" "$pkgdir/usr/share/applications/flatstore.desktop"
+  install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

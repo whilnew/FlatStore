@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="media/icon.png" width="128" alt="Flat Store Icon" />
+  <img src="media/icon.png" width="128" alt="FlatStore Icon" />
 </p>
 
-<h1 align="center">Flat Store (<code>flatstore</code>)</h1>
+<h1 align="center">FlatStore (<code>flatstore</code>)</h1>
 
 <p align="center">
   A lightweight, fast Flatpak application store &amp; permission manager written in Rust.
@@ -16,7 +16,7 @@
 
 ## Overview
 
-**Flat Store** (`flatstore`) combines local AppStream discovery, Flathub popularity ranking, non-blocking Flatpak lifecycle management, and Flatseal-compatible 3-state permission overrides into a snappy Terminal UI (with native Kitty PNG icon rendering, including inside `tmux`).
+**FlatStore** (`flatstore`) combines local AppStream discovery, Flathub popularity ranking, non-blocking Flatpak lifecycle management, and Flatseal-compatible 3-state permission overrides into a snappy Terminal UI (with native Kitty PNG icon rendering, including inside `tmux`).
 
 ### Key Features
 
@@ -79,6 +79,14 @@ Or run the compiled binary directly:
 ./target/release/flatstore
 ```
 
+### Arch Linux (`PKGBUILD`)
+
+```bash
+git clone https://github.com/whilnew/flatstore.git
+cd flatstore/packaging/flatstore-git
+makepkg -si
+```
+
 ---
 
 ## Roadmap
@@ -102,7 +110,7 @@ Or run the compiled binary directly:
 
 ## Copyright & License
 
-`Flat Store` (`flatstore`)  
-Copyright (C) 2026 Phạm Minh Duy (`whilnew`)
+`FlatStore` (`flatstore`)  
+Copyright (C) Whilnew
 
 This program is free software; you can redistribute it and/or modify it under the terms of the **GNU General Public License** as published by the Free Software Foundation; either version 2 of the License, or (at your option) any later version. See the [LICENSE](LICENSE) file for the full license text.
