@@ -1,5 +1,6 @@
 mod app;
 mod kitty;
+mod sixel;
 mod terminal;
 mod ui;
 
@@ -10,7 +11,8 @@ use crossterm::event::{self, Event};
 use flatstore_core::worker::{WorkerCommand, WorkerHandle};
 
 use crate::app::TuiApp;
-use crate::kitty::{detect_kitty, detect_kitty_mode, KittyMode, KittyRenderer};
+use crate::kitty::{detect_terminal_graphics, KittyMode, KittyRenderer};
+use crate::sixel::{query_cell_pixel_size, SixelRenderer, TerminalGraphics};
 use crate::terminal::{install_panic_hook, TerminalGuard};
 
 /// Launches the interactive Terminal UI (`ratatui` + `crossterm`).
@@ -20,11 +22,14 @@ pub fn run() -> anyhow::Result<()> {
     let mut guard = TerminalGuard::new()?;
     worker.send(WorkerCommand::LoadCatalog)?;
 
-    let kitty_supported = detect_kitty();
-    let (kitty_mode, env_warning) = detect_kitty_mode();
-    let mut app = TuiApp::new_with_kitty(kitty_supported);
+    let (graphics, kitty_mode, env_warning) = detect_terminal_graphics();
+    if graphics.is_supported() {
+        worker.send(WorkerCommand::FetchPromoIcon)?;
+    }
+    let mut app = TuiApp::new_with_graphics(graphics);
     app.set_env_warning(env_warning);
     let mut kitty_renderer = KittyRenderer::new_with_mode(kitty_mode);
+    let mut sixel_renderer = SixelRenderer::new(graphics == TerminalGraphics::Foot);
     let mut dirty = true;
 
     while !app.should_quit() {
@@ -37,6 +42,7 @@ pub fn run() -> anyhow::Result<()> {
         }
 
         if dirty {
+            sixel_renderer.clear_previous(&mut io::stdout())?;
             let mut frame_info = ui::RenderFrameInfo::default();
             guard.terminal_mut().draw(|frame| {
                 let ids = if kitty_mode == KittyMode::TmuxPassthrough {
@@ -46,12 +52,21 @@ pub fn run() -> anyhow::Result<()> {
                 };
                 frame_info = ui::render_with_placeholders(frame, &mut app, ids);
             })?;
-            let needs_redraw = kitty_renderer.sync(
-                &mut io::stdout(),
-                frame_info.should_render_icons,
-                &frame_info.icon_placements,
-            )?;
-            dirty = needs_redraw;
+            dirty = if graphics == TerminalGraphics::Foot {
+                sixel_renderer.draw(
+                    &mut io::stdout(),
+                    frame_info.should_render_icons,
+                    &frame_info.icon_placements,
+                    query_cell_pixel_size(),
+                )?;
+                false
+            } else {
+                kitty_renderer.sync(
+                    &mut io::stdout(),
+                    frame_info.should_render_icons,
+                    &frame_info.icon_placements,
+                )?
+            };
         }
 
         if event::poll(Duration::from_millis(50))? {
@@ -73,6 +88,7 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
 
+    let _ = sixel_renderer.clear_previous(&mut io::stdout());
     let _ = kitty_renderer.sync(&mut io::stdout(), false, &[]);
     drop(guard);
     worker.shutdown();

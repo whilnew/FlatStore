@@ -98,6 +98,41 @@ pub fn detect_kitty_mode() -> (KittyMode, Option<String>) {
     }
 }
 
+/// Detects terminal image support in priority order: Kitty -> Foot (Sixel) -> None.
+pub fn detect_terminal_graphics() -> (crate::sixel::TerminalGraphics, KittyMode, Option<String>) {
+    if detect_kitty() {
+        let (mode, warn) = detect_kitty_mode();
+        let gfx = if mode == KittyMode::Disabled {
+            crate::sixel::TerminalGraphics::None
+        } else {
+            crate::sixel::TerminalGraphics::Kitty
+        };
+        return (gfx, mode, warn);
+    }
+    if crate::sixel::detect_foot() {
+        if in_tmux() && !(check_tmux_passthrough() || enable_tmux_pane_passthrough()) {
+            return (
+                crate::sixel::TerminalGraphics::None,
+                KittyMode::Disabled,
+                Some(
+                    "Inside tmux on foot and failed to enable pane allow-passthrough — run: tmux set -g allow-passthrough on"
+                        .to_string(),
+                ),
+            );
+        }
+        return (
+            crate::sixel::TerminalGraphics::Foot,
+            KittyMode::Disabled,
+            None,
+        );
+    }
+    (
+        crate::sixel::TerminalGraphics::None,
+        KittyMode::Disabled,
+        None,
+    )
+}
+
 /// Wraps an escape sequence inside `tmux` DCS passthrough (`\x1bPtmux;...\x1b\\`).
 pub fn wrap_tmux_passthrough(seq: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(seq.len() + 16);

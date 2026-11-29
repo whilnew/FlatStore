@@ -335,6 +335,7 @@ dependencies = [
  "anyhow",
  "base64",
  "crossterm",
+ "flate2",
  "flatstore-core",
  "ratatui",
  "tempfile",

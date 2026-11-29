@@ -8,6 +8,7 @@ authors.workspace = true
 flatstore-core = { path = "../flatstore-core" }
 anyhow.workspace = true
 base64.workspace = true
+flate2.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 

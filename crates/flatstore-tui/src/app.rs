@@ -11,6 +11,10 @@ use flatstore_core::popularity::apply_popularity;
 use flatstore_core::search::filter_apps_with_category;
 use flatstore_core::worker::{WorkerCommand, WorkerEvent};
 use ratatui::widgets::ListState;
+use crate::sixel::TerminalGraphics;
+
+pub const AUR_STORE_REPO_URL: &str = "https://github.com/TheFarNickel/AUR-Store";
+pub const AUR_STORE_PROMO_TEXT: &str = "Enjoy this store? Consider installing AUR-Store too!";
 
 /// Curated top-level AppStream categories shown in the global Sidebar.
 pub const SIDEBAR_CATEGORIES: &[&str] = &[
@@ -149,19 +153,27 @@ pub enum ViewMode {
 }
 
 impl ViewMode {
-    pub fn label(self) -> &'static str {
+    pub fn label_for(self, graphics: TerminalGraphics) -> &'static str {
         match self {
             Self::List => "List",
             Self::CardGrid => "Card Grid",
-            Self::IconGrid => "Icon Grid (Kitty)",
+            Self::IconGrid => match graphics {
+                TerminalGraphics::Foot => "Icon Grid (Foot/Sixel)",
+                TerminalGraphics::Kitty | TerminalGraphics::None => "Icon Grid (Kitty)",
+            },
         }
     }
 
-    pub fn description(self) -> &'static str {
+    pub fn description_for(self, graphics: TerminalGraphics) -> &'static str {
         match self {
             Self::List => "Single-row per app with full summary",
             Self::CardGrid => "Periodic-table style text tiles",
-            Self::IconGrid => "Tiles with Kitty PNG icon on top, name below",
+            Self::IconGrid => match graphics {
+                TerminalGraphics::Foot => "Tiles with Sixel PNG icon on top, name below",
+                TerminalGraphics::Kitty | TerminalGraphics::None => {
+                    "Tiles with Kitty PNG icon on top, name below"
+                }
+            },
         }
     }
 }
@@ -198,7 +210,7 @@ pub struct TuiApp {
     query: String,
     search_focused: bool,
     view: View,
-    kitty_supported: bool,
+    graphics: TerminalGraphics,
     view_mode: ViewMode,
     view_menu_open: bool,
     view_menu_selected: usize,
@@ -235,6 +247,7 @@ pub struct TuiApp {
     unused_loading: bool,
     unused_error: Option<String>,
     unused_state: ListState,
+    promo_icon_path: Option<PathBuf>,
 }
 
 impl Default for TuiApp {
@@ -249,11 +262,29 @@ impl TuiApp {
     }
 
     pub fn new_with_kitty(kitty_supported: bool) -> Self {
-        let default_mode = if kitty_supported {
+        let graphics = if kitty_supported {
+            TerminalGraphics::Kitty
+        } else {
+            TerminalGraphics::None
+        };
+        Self::new_with_graphics(graphics)
+    }
+
+    pub fn new_with_graphics(graphics: TerminalGraphics) -> Self {
+        let image_supported = graphics.is_supported();
+        let default_mode = if image_supported {
             ViewMode::IconGrid
         } else {
             ViewMode::List
         };
+        #[cfg(not(test))]
+        let promo_icon_path = if image_supported {
+            flatstore_core::worker::cached_promo_icon_if_valid()
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let promo_icon_path = None;
         Self {
             apps: Vec::new(),
             remotes: Vec::new(),
@@ -263,7 +294,7 @@ impl TuiApp {
             query: String::new(),
             search_focused: false,
             view: View::Browse,
-            kitty_supported,
+            graphics,
             view_mode: default_mode,
             view_menu_open: false,
             view_menu_selected: 0,
@@ -300,6 +331,7 @@ impl TuiApp {
             unused_loading: false,
             unused_error: None,
             unused_state: ListState::default(),
+            promo_icon_path,
         }
     }
 
@@ -371,12 +403,16 @@ impl TuiApp {
         self.view_mode
     }
 
+    pub fn graphics(&self) -> TerminalGraphics {
+        self.graphics
+    }
+
     pub fn kitty_supported(&self) -> bool {
-        self.kitty_supported
+        self.graphics.is_supported()
     }
 
     pub fn available_view_modes(&self) -> Vec<ViewMode> {
-        if self.kitty_supported {
+        if self.graphics.is_supported() {
             vec![ViewMode::IconGrid, ViewMode::CardGrid, ViewMode::List]
         } else {
             vec![ViewMode::List, ViewMode::CardGrid]
@@ -455,6 +491,19 @@ impl TuiApp {
 
     pub fn sidebar_cursor(&self) -> usize {
         self.sidebar_cursor
+    }
+
+    pub fn is_promo_selected(&self) -> bool {
+        self.sidebar_cursor == SidebarSection::all_sections().len()
+    }
+
+    pub fn promo_icon_path(&self) -> Option<&PathBuf> {
+        self.promo_icon_path.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn set_promo_icon_path(&mut self, path: Option<PathBuf>) {
+        self.promo_icon_path = path;
     }
 
     pub fn active_section(&self) -> &SidebarSection {
@@ -982,6 +1031,9 @@ impl TuiApp {
                     }
                 }
             }
+            WorkerEvent::PromoIconReady(path) => {
+                self.promo_icon_path = Some(path);
+            }
         }
     }
 
@@ -1092,29 +1144,31 @@ impl TuiApp {
 
     fn handle_sidebar_key(&mut self, key: KeyEvent) -> Option<WorkerCommand> {
         let sections = SidebarSection::all_sections();
-        let len = sections.len();
+        let promo_idx = sections.len();
+        let total = promo_idx + 1;
         match key.code {
             KeyCode::Esc => {
                 self.sidebar_open = false;
                 None
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                if len > 0 {
-                    self.sidebar_cursor = (self.sidebar_cursor + 1) % len;
-                }
+                self.sidebar_cursor = (self.sidebar_cursor + 1) % total;
                 None
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                if len > 0 {
-                    self.sidebar_cursor = if self.sidebar_cursor == 0 {
-                        len - 1
-                    } else {
-                        self.sidebar_cursor - 1
-                    };
-                }
+                self.sidebar_cursor = if self.sidebar_cursor == 0 {
+                    total - 1
+                } else {
+                    self.sidebar_cursor - 1
+                };
                 None
             }
             KeyCode::Enter => {
+                if self.sidebar_cursor == promo_idx {
+                    self.sidebar_open = false;
+                    self.open_promo_url();
+                    return None;
+                }
                 let Some(chosen) = sections.get(self.sidebar_cursor).cloned() else {
                     self.sidebar_open = false;
                     return None;
@@ -1158,6 +1212,31 @@ impl TuiApp {
                 }
             }
             _ => None,
+        }
+    }
+
+    fn open_promo_url(&mut self) {
+        #[cfg(not(test))]
+        {
+            use std::process::{Command, Stdio};
+            match Command::new("xdg-open")
+                .arg(AUR_STORE_REPO_URL)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(_) => {
+                    self.status_message = format!("Opened {AUR_STORE_REPO_URL} in browser");
+                }
+                Err(err) => {
+                    self.status_message = format!("Failed to open browser: {err}");
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            self.status_message = format!("Opened {AUR_STORE_REPO_URL} in browser");
         }
     }
 
@@ -2667,5 +2746,24 @@ mod tests {
             app.handle_key(key(KeyCode::Enter)),
             Some(WorkerCommand::CancelOp { task_id: 2 })
         );
+    }
+
+    #[test]
+    fn sidebar_promo_box_can_be_selected_and_opens_github_url() {
+        let mut app = TuiApp::new_with_kitty(false);
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(app.sidebar_open());
+        assert!(!app.is_promo_selected());
+
+        // Press k / Up from index 0 wraps straight to the AUR-Store promo box
+        app.handle_key(key(KeyCode::Char('k')));
+        assert!(app.is_promo_selected());
+
+        // Pressing Enter opens AUR-Store GitHub URL and preserves active_section
+        let cmd = app.handle_key(key(KeyCode::Enter));
+        assert!(cmd.is_none());
+        assert!(!app.sidebar_open());
+        assert_eq!(app.active_section(), &SidebarSection::Home);
+        assert!(app.status_message().contains(AUR_STORE_REPO_URL));
     }
 }

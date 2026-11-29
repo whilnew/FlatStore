@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::appstream::{default_roots, load_appstream_catalog};
 use crate::catalog::merge_catalog;
@@ -43,6 +46,7 @@ pub enum WorkerCommand {
         is_installed: bool,
         changes: Vec<OverrideChange>,
     },
+    FetchPromoIcon,
     Shutdown,
 }
 
@@ -86,6 +90,69 @@ pub enum WorkerEvent {
         scope: InstallScope,
         result: Result<PermissionReport, String>,
     },
+    PromoIconReady(PathBuf),
+}
+
+pub const AUR_STORE_ICON_URL: &str =
+    "https://raw.githubusercontent.com/TheFarNickel/AUR-store/refs/heads/main/assets/aur-store.png";
+
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Returns the cache path for the AUR-Store promo icon if `$XDG_CACHE_HOME` or `$HOME` is set.
+pub fn default_promo_icon_cache_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })?;
+    Some(base.join("flatstore").join("aur-store.png"))
+}
+
+fn is_valid_png_file(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).is_ok() && &header == PNG_MAGIC
+}
+
+/// Returns the cached AUR-Store promo icon path if it already exists on disk as a valid PNG.
+pub fn cached_promo_icon_if_valid() -> Option<PathBuf> {
+    let path = default_promo_icon_cache_path()?;
+    is_valid_png_file(&path).then_some(path)
+}
+
+/// Downloads and caches the AUR-Store promo icon if not already cached.
+pub fn fetch_and_cache_promo_icon() -> Option<PathBuf> {
+    let dest = default_promo_icon_cache_path()?;
+    if is_valid_png_file(&dest) {
+        return Some(dest);
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(8))
+        .build();
+    let resp = agent.get(AUR_STORE_ICON_URL).call().ok()?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if !bytes.starts_with(PNG_MAGIC) {
+        return None;
+    }
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    let tmp_path = dest.with_file_name(format!("aur-store.{}.png.tmp", std::process::id()));
+    std::fs::write(&tmp_path, &bytes).ok()?;
+    std::fs::rename(&tmp_path, &dest).ok()?;
+    Some(dest)
 }
 
 /// Catalog payload returned by [`CatalogBackend::load_catalog`].
@@ -355,6 +422,11 @@ impl WorkerHandle {
                             });
                         }
                         WorkerCommand::EnqueueOp { .. } | WorkerCommand::CancelOp { .. } => {}
+                        WorkerCommand::FetchPromoIcon => {
+                            if let Some(path) = fetch_and_cache_promo_icon() {
+                                let _ = query_evt_tx.send(WorkerEvent::PromoIconReady(path));
+                            }
+                        }
                         WorkerCommand::Shutdown => break,
                     }
                 }

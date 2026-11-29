@@ -10,7 +10,7 @@ use ratatui::Frame;
 
 use crate::app::{
     AppLifecycleState, ConfirmModal, OverridesModal, PermissionState, SidebarSection,
-    TaskQueueItem, TaskStatus, TuiApp, View, ViewMode,
+    TaskQueueItem, TaskStatus, TuiApp, View, ViewMode, AUR_STORE_PROMO_TEXT, AUR_STORE_REPO_URL,
 };
 use crate::kitty::{placeholder_symbol, IconPlacement};
 
@@ -39,12 +39,20 @@ pub fn render_with_placeholders(
     let bg_placeholders = if overlay_open { None } else { placeholder_ids };
 
     let narrow_sidebar_drawer = app.sidebar_open() && area.width < 60;
+    let mut sidebar_frame_info = RenderFrameInfo::default();
     let content_area = if app.sidebar_open() && !narrow_sidebar_drawer {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(26), Constraint::Min(30)])
             .split(area);
-        render_sidebar(frame, cols[0], app);
+        render_sidebar(
+            frame,
+            cols[0],
+            app,
+            bg_placeholders,
+            !overlay_open,
+            &mut sidebar_frame_info,
+        );
         cols[1]
     } else {
         area
@@ -88,11 +96,25 @@ pub fn render_with_placeholders(
         let drawer_w = 24u16.min(area.width.saturating_sub(2));
         let drawer_rect = Rect::new(area.x, area.y, drawer_w, area.height);
         frame.render_widget(Clear, drawer_rect);
-        render_sidebar(frame, drawer_rect, app);
         if drawer_w > 0 {
             frame_info.icon_placements.retain(|p| p.area.x >= drawer_rect.x + drawer_rect.width);
         }
+        render_sidebar(
+            frame,
+            drawer_rect,
+            app,
+            bg_placeholders,
+            !overlay_open,
+            &mut sidebar_frame_info,
+        );
     }
+
+    if sidebar_frame_info.should_render_icons {
+        frame_info.should_render_icons = true;
+    }
+    frame_info
+        .icon_placements
+        .extend(sidebar_frame_info.icon_placements);
 
     if app.queue_modal_open() {
         frame_info.should_render_icons = false;
@@ -196,7 +218,7 @@ fn render_browse(
         .border_style(Style::default().fg(Color::DarkGray))
         .title(format!(
             " Flat Store{cat_badge} — {} ({}) ",
-            app.view_mode().label(),
+            app.view_mode().label_for(app.graphics()),
             app.filtered_count()
         ));
 
@@ -299,7 +321,42 @@ fn render_browse(
     frame_info
 }
 
-fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+fn wrapped_word_line_count(text: &str, width: u16) -> u16 {
+    let w = width.max(1) as usize;
+    let mut lines = 1usize;
+    let mut col = 0usize;
+    for word in text.split_whitespace() {
+        let len = word.chars().count();
+        if col == 0 {
+            if len > w {
+                lines += (len - 1) / w;
+                col = ((len - 1) % w) + 1;
+            } else {
+                col = len;
+            }
+        } else if col + 1 + len <= w {
+            col += 1 + len;
+        } else {
+            lines += 1;
+            if len > w {
+                lines += (len - 1) / w;
+                col = ((len - 1) % w) + 1;
+            } else {
+                col = len;
+            }
+        }
+    }
+    lines as u16
+}
+
+fn render_sidebar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    placeholder_ids: Option<&HashMap<PathBuf, u8>>,
+    allow_kitty_icons: bool,
+    frame_info: &mut RenderFrameInfo,
+) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
@@ -310,6 +367,41 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     if inner.width < 8 || inner.height < 4 {
         return;
     }
+
+    let promo_inner_w = inner.width.saturating_sub(2);
+    let promo_para = Paragraph::new(AUR_STORE_PROMO_TEXT)
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true });
+    let promo_text_rows = wrapped_word_line_count(AUR_STORE_PROMO_TEXT, promo_inner_w);
+    let url_para = Paragraph::new(AUR_STORE_REPO_URL)
+        .alignment(Alignment::Center)
+        .style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::UNDERLINED),
+        )
+        .wrap(Wrap { trim: false });
+    let url_rows = (AUR_STORE_REPO_URL.chars().count() as u16)
+        .div_ceil(promo_inner_w.max(1))
+        .max(1);
+
+    let promo_box_height = if app.kitty_supported() {
+        // Borders (2) + Kitty icon (3) + spacer (1) + promo text
+        2 + 3 + 1 + promo_text_rows
+    } else {
+        // Borders (2) + promo text + spacer (1) + GitHub URL (no top padding)
+        2 + promo_text_rows + 1 + url_rows
+    };
+
+    let (menu_area, promo_area) = if promo_inner_w >= 8 && inner.height >= promo_box_height + 5 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(4), Constraint::Length(promo_box_height)])
+            .split(inner);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (inner, None)
+    };
 
     let sections = SidebarSection::all_sections();
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(sections.len() + 3);
@@ -369,10 +461,85 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         Style::default().fg(Color::DarkGray),
     )));
 
-    let visible_h = inner.height.max(1);
-    let scroll_y = cursor_line_idx.saturating_sub(visible_h.saturating_sub(2));
+    let visible_h = menu_area.height.max(1);
+    let scroll_y = if app.is_promo_selected() {
+        (lines.len() as u16).saturating_sub(visible_h)
+    } else {
+        cursor_line_idx.saturating_sub(visible_h.saturating_sub(2))
+    };
     let sidebar_widget = Paragraph::new(lines).scroll((scroll_y, 0));
-    frame.render_widget(sidebar_widget, inner);
+    frame.render_widget(sidebar_widget, menu_area);
+
+    if let Some(promo_rect) = promo_area {
+        let is_selected = app.is_promo_selected();
+        let border_color = if is_selected {
+            Color::Green
+        } else {
+            Color::Yellow
+        };
+        let title = if is_selected {
+            " > AUR-Store "
+        } else {
+            " AUR-Store "
+        };
+        let promo_block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color))
+            .title(title);
+        let promo_inner = promo_block.inner(promo_rect);
+        frame.render_widget(promo_block, promo_rect);
+
+        if promo_inner.width == 0 || promo_inner.height == 0 {
+            return;
+        }
+
+        if app.kitty_supported() {
+            let icon_w = 6.min(promo_inner.width);
+            let icon_h = 3.min(promo_inner.height);
+            let icon_x = promo_inner.x + promo_inner.width.saturating_sub(icon_w) / 2;
+            let icon_rect = Rect::new(icon_x, promo_inner.y, icon_w, icon_h);
+            if allow_kitty_icons {
+                if let Some(path) = app.promo_icon_path() {
+                    if let Some(ids) = placeholder_ids {
+                        if let Some(&id) = ids.get(path) {
+                            render_placeholder_cells(frame.buffer_mut(), icon_rect, id);
+                        }
+                    }
+                    frame_info.should_render_icons = true;
+                    frame_info.icon_placements.push(IconPlacement {
+                        path: Some(path.clone()),
+                        area: icon_rect,
+                    });
+                }
+            }
+
+            let text_y = promo_inner.y + 4;
+            if text_y < promo_inner.y + promo_inner.height {
+                let text_rect = Rect::new(
+                    promo_inner.x,
+                    text_y,
+                    promo_inner.width,
+                    (promo_inner.y + promo_inner.height - text_y).min(promo_text_rows),
+                );
+                frame.render_widget(promo_para, text_rect);
+            }
+        } else {
+            let text_h = promo_text_rows.min(promo_inner.height);
+            let text_rect = Rect::new(promo_inner.x, promo_inner.y, promo_inner.width, text_h);
+            frame.render_widget(promo_para, text_rect);
+
+            let url_y = promo_inner.y + text_h + 1;
+            if url_y < promo_inner.y + promo_inner.height {
+                let url_rect = Rect::new(
+                    promo_inner.x,
+                    url_y,
+                    promo_inner.width,
+                    promo_inner.y + promo_inner.height - url_y,
+                );
+                frame.render_widget(url_para, url_rect);
+            }
+        }
+    }
 }
 
 struct ActionHeaderSpec<'a> {
@@ -844,9 +1011,9 @@ fn render_view_menu(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             };
             Line::from(vec![
                 Span::styled(format!("{cursor} {active_dot} "), style),
-                Span::styled(mode.label(), style),
+                Span::styled(mode.label_for(app.graphics()), style),
                 Span::styled(
-                    format!(" — {}", mode.description()),
+                    format!(" — {}", mode.description_for(app.graphics())),
                     Style::default().fg(Color::DarkGray),
                 ),
             ])
@@ -2556,5 +2723,74 @@ mod tests {
         assert!(txt.contains("[Installing...]"), "detail:\n{txt}");
         assert!(txt.contains("Cancel (Enter)"), "detail:\n{txt}");
         assert!(!txt.contains("Install (Enter)"), "detail must disable Install button:\n{txt}");
+    }
+
+    #[test]
+    fn ui_sidebar_promo_box_adapts_to_kitty_and_selection_colors() {
+        // 1) Non-Kitty: no icon, snug top border directly above invite text, shows GitHub URL, Yellow -> Green on select
+        let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        let mut app = TuiApp::new_with_kitty(false);
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+
+        let mut info = RenderFrameInfo::default();
+        terminal.draw(|f| { info = render(f, &mut app); }).unwrap();
+        assert!(!info.should_render_icons);
+        assert!(info.icon_placements.is_empty());
+
+        let txt = buffer_text(&terminal);
+        assert!(txt.contains("AUR-Store"), "promo title:\n{txt}");
+        assert!(txt.contains("Enjoy this store?"), "promo text:\n{txt}");
+        assert!(
+            txt.contains("https://github.com/") && txt.contains("FarNickel/AUR-Store"),
+            "github url:\n{txt}"
+        );
+
+        // Verify top border of AUR-Store box is immediately above "Enjoy this store?" (no wasted rows)
+        let lines: Vec<&str> = txt.lines().collect();
+        let box_top_idx = lines.iter().position(|l| l.contains("AUR-Store") && l.contains('┌')).unwrap();
+        assert!(
+            lines[box_top_idx + 1].contains("Enjoy this store?"),
+            "non-kitty box should have snug top border:\n{}\n{}",
+            lines[box_top_idx],
+            lines[box_top_idx + 1]
+        );
+        let top_x = lines[box_top_idx].chars().position(|c| c == '┌').unwrap() as u16;
+        assert_eq!(
+            terminal.backend().buffer()[(top_x, box_top_idx as u16)].fg,
+            Color::Yellow
+        );
+
+        // Select promo box with 'k' -> border turns Green
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert!(app.is_promo_selected());
+        terminal.draw(|f| { let _ = render(f, &mut app); }).unwrap();
+        assert_eq!(
+            terminal.backend().buffer()[(top_x, box_top_idx as u16)].fg,
+            Color::Green
+        );
+
+        // 2) Kitty: taller box with icon placement above invite text, and omits GitHub URL
+        let tmp = tempfile::tempdir().unwrap();
+        let icon_png = tmp.path().join("aur-store.png");
+        std::fs::write(&icon_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut kitty_app = TuiApp::new_with_kitty(true);
+        kitty_app.set_promo_icon_path(Some(icon_png.clone()));
+        kitty_app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+
+        let mut kitty_info = RenderFrameInfo::default();
+        terminal.draw(|f| { kitty_info = render(f, &mut kitty_app); }).unwrap();
+        assert!(kitty_info.should_render_icons);
+        assert!(
+            kitty_info.icon_placements.iter().any(|p| p.path.as_ref() == Some(&icon_png)),
+            "expected AUR-Store icon placement: {:?}",
+            kitty_info.icon_placements
+        );
+        let kitty_txt = buffer_text(&terminal);
+        assert!(kitty_txt.contains("Enjoy this store?"), "kitty promo text:\n{kitty_txt}");
+        assert!(
+            !kitty_txt.contains("TheFarNickel/AUR-Store"),
+            "kitty promo box should omit GitHub URL:\n{kitty_txt}"
+        );
     }
 }
