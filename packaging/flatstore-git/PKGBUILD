@@ -1,6 +1,6 @@
 # Maintainer: Whilnew <https://github.com/whilnew>
 pkgname=flatstore-git
-pkgver=0.1.0.r0.g0000000
+pkgver=0.1.0.r45.g7d07c2e
 pkgrel=1
 pkgdesc="Lightweight Flatpak application store and permission manager"
 arch=('x86_64' 'aarch64')
@@ -10,6 +10,7 @@ depends=('flatpak' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'git')
 provides=('flatstore')
 conflicts=('flatstore')
+options=('!lto')
 source=("$pkgname::git+https://github.com/whilnew/flatstore.git")
 sha256sums=('SKIP')
 

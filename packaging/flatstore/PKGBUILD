@@ -9,6 +9,7 @@ license=('GPL-2.0-or-later')
 depends=('flatpak' 'gcc-libs' 'glibc')
 makedepends=('cargo')
 conflicts=('flatstore-git' 'flatstore-bin')
+options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 # Run `updpkgsums` after publishing the GitHub tag v0.1.0
 sha256sums=('SKIP')

@@ -12,6 +12,7 @@ pkgbase = flatstore
 	depends = glibc
 	conflicts = flatstore-git
 	conflicts = flatstore-bin
+	options = !lto
 	source = flatstore-0.1.0.tar.gz::https://github.com/whilnew/flatstore/archive/refs/tags/v0.1.0.tar.gz
 	sha256sums = SKIP
 

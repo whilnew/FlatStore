@@ -1,6 +1,6 @@
 pkgbase = flatstore-git
 	pkgdesc = Lightweight Flatpak application store and permission manager
-	pkgver = 0.1.0.r0.g0000000
+	pkgver = 0.1.0.r45.g7d07c2e
 	pkgrel = 1
 	url = https://github.com/whilnew/flatstore
 	arch = x86_64
@@ -13,6 +13,7 @@ pkgbase = flatstore-git
 	depends = glibc
 	provides = flatstore
 	conflicts = flatstore
+	options = !lto
 	source = flatstore-git::git+https://github.com/whilnew/flatstore.git
 	sha256sums = SKIP
 

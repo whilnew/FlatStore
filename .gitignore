@@ -2,3 +2,8 @@
 *.swp
 .DS_Store
 .superpowers/
+packaging/*/src/
+packaging/*/pkg/
+packaging/*/*.pkg.tar.*
+packaging/*/flatstore-git/
+packaging/*/*.tar.gz
