@@ -10,9 +10,11 @@ depends=('flatpak' 'gcc-libs' 'glibc')
 makedepends=('cargo')
 conflicts=('flatstore-git' 'flatstore-bin')
 options=('!lto')
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+        "flatstore.desktop")
 # Run `updpkgsums` after publishing the GitHub tag v0.1.0
-sha256sums=('SKIP')
+sha256sums=('SKIP'
+            'SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"
@@ -38,7 +40,7 @@ package() {
   cd "$pkgname-$pkgver"
   install -Dm755 "target/release/flatstore" "$pkgdir/usr/bin/flatstore"
   install -Dm644 "media/icon.png" "$pkgdir/usr/share/pixmaps/flatstore.png"
-  install -Dm644 "packaging/flatstore/flatstore.desktop" "$pkgdir/usr/share/applications/flatstore.desktop"
+  install -Dm644 "$srcdir/flatstore.desktop" "$pkgdir/usr/share/applications/flatstore.desktop"
   install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

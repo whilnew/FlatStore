@@ -11,8 +11,10 @@ makedepends=('cargo' 'git')
 provides=('flatstore')
 conflicts=('flatstore')
 options=('!lto')
-source=("$pkgname::git+https://github.com/whilnew/flatstore.git")
-sha256sums=('SKIP')
+source=("$pkgname::git+https://github.com/whilnew/flatstore.git"
+        "flatstore.desktop")
+sha256sums=('SKIP'
+            'SKIP')
 
 pkgver() {
   cd "$pkgname"
@@ -43,7 +45,7 @@ package() {
   cd "$pkgname"
   install -Dm755 "target/release/flatstore" "$pkgdir/usr/bin/flatstore"
   install -Dm644 "media/icon.png" "$pkgdir/usr/share/pixmaps/flatstore.png"
-  install -Dm644 "packaging/flatstore-git/flatstore.desktop" "$pkgdir/usr/share/applications/flatstore.desktop"
+  install -Dm644 "$srcdir/flatstore.desktop" "$pkgdir/usr/share/applications/flatstore.desktop"
   install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

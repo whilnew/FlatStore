@@ -14,6 +14,8 @@ pkgbase = flatstore
 	conflicts = flatstore-bin
 	options = !lto
 	source = flatstore-0.1.0.tar.gz::https://github.com/whilnew/flatstore/archive/refs/tags/v0.1.0.tar.gz
+	source = flatstore.desktop
+	sha256sums = SKIP
 	sha256sums = SKIP
 
 pkgname = flatstore
