@@ -2,6 +2,7 @@
 *.swp
 .DS_Store
 .superpowers/
+docs/superpowers
 packaging/*/src/
 packaging/*/pkg/
 packaging/*/*.pkg.tar.*
