@@ -69,6 +69,16 @@ pub enum TaskStatus {
     Failed,
 }
 
+/// Effective per-app installation/action state derived from catalog + active queues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppLifecycleState {
+    NotInstalled,
+    Queued,
+    Installing,
+    Uninstalling,
+    Installed,
+}
+
 /// One queued or active Flatpak lifecycle task shown inside the Task Queue modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskQueueItem {
@@ -511,6 +521,31 @@ impl TuiApp {
             .any(|b| b.op.target_app_id() == Some(app_id))
     }
 
+    pub fn app_lifecycle_state(&self, entry: &AppEntry) -> AppLifecycleState {
+        if self.is_uninstall_pending(&entry.id) {
+            return AppLifecycleState::Uninstalling;
+        }
+        if let Some(task) = self.tasks.iter().find(|t| {
+            matches!(t.status, TaskStatus::Queued | TaskStatus::Running)
+                && t.op.target_app_id() == Some(entry.id.as_str())
+                && matches!(
+                    t.op,
+                    LifecycleOp::Install { .. } | LifecycleOp::UpdateRef { .. }
+                )
+        }) {
+            return match task.status {
+                TaskStatus::Running => AppLifecycleState::Installing,
+                TaskStatus::Queued => AppLifecycleState::Queued,
+                _ => unreachable!(),
+            };
+        }
+        if entry.installed.is_some() {
+            AppLifecycleState::Installed
+        } else {
+            AppLifecycleState::NotInstalled
+        }
+    }
+
     pub fn drain_worker_commands(&mut self) -> Vec<WorkerCommand> {
         std::mem::take(&mut self.pending_commands)
     }
@@ -573,9 +608,16 @@ impl TuiApp {
         let Some(entry) = self.find_by_key(key).cloned() else {
             return;
         };
-        if self.is_uninstall_pending(&entry.id) {
-            self.status_message = format!("Already uninstalling {}...", entry.name);
-            return;
+        match self.app_lifecycle_state(&entry) {
+            AppLifecycleState::Installing | AppLifecycleState::Queued => {
+                self.status_message = format!("{} is already in the install queue.", entry.name);
+                return;
+            }
+            AppLifecycleState::Uninstalling => {
+                self.status_message = format!("Already uninstalling {}...", entry.name);
+                return;
+            }
+            AppLifecycleState::NotInstalled | AppLifecycleState::Installed => {}
         }
         let icon_path = entry.resolve_icon_path();
         if entry.installed.is_some() {
@@ -2440,5 +2482,64 @@ mod tests {
             }),
         });
         assert!(!app.overrides_modal().unwrap().saving);
+    }
+
+    #[test]
+    fn per_app_installing_state_blocks_duplicate_enqueue_without_blocking_other_apps() {
+        let mut app = TuiApp::new_with_kitty(false);
+        let apps = sample_apps();
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: apps.clone(),
+            remotes: vec![],
+            warnings: vec![],
+        });
+
+        // Queue Install for org.gimp.GIMP (index 0)
+        app.handle_key(key(KeyCode::Enter)); // Detail GIMP
+        app.handle_key(key(KeyCode::Enter)); // Confirm
+        let cmd = app.handle_key(key(KeyCode::Enter)); // Enqueue
+        assert!(matches!(cmd, Some(WorkerCommand::EnqueueOp { task_id: 1, .. })));
+        app.handle_key(key(KeyCode::Char('i'))); // Close queue modal quickly
+        assert!(!app.queue_modal_open());
+
+        // Still on GIMP Detail: state is Queued -> pressing Enter again does NOT open Confirm or re-enqueue!
+        assert_eq!(
+            app.app_lifecycle_state(app.find_by_key(&apps[1].key()).unwrap()),
+            AppLifecycleState::Queued
+        );
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(app.confirm_modal().is_none());
+        assert_eq!(app.queued_tasks().len(), 1);
+
+        // Start task 1 -> state becomes Installing
+        app.apply_worker_event(WorkerEvent::OpStarted { task_id: 1 });
+        assert_eq!(
+            app.app_lifecycle_state(app.find_by_key(&apps[1].key()).unwrap()),
+            AppLifecycleState::Installing
+        );
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(app.confirm_modal().is_none());
+
+        // Exit to Browse, open Quad (another uninstalled app) -> still NotInstalled and CAN be installed!
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_entry().unwrap().id, "org.quad.Tool");
+        assert_eq!(
+            app.app_lifecycle_state(app.selected_entry().unwrap()),
+            AppLifecycleState::NotInstalled
+        );
+        app.handle_key(key(KeyCode::Enter)); // Detail Quad
+        app.handle_key(key(KeyCode::Enter)); // Confirm Quad
+        assert!(app.confirm_modal().is_some());
+        let cmd2 = app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(cmd2, Some(WorkerCommand::EnqueueOp { task_id: 2, .. })));
+        app.handle_key(key(KeyCode::Char('i'))); // Close queue modal
+
+        // Re-open GIMP Detail -> STILL Installing (preserved across navigation)!
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('k')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(app.confirm_modal().is_none());
     }
 }

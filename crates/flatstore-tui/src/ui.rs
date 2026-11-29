@@ -9,8 +9,8 @@ use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, 
 use ratatui::Frame;
 
 use crate::app::{
-    ConfirmModal, OverridesModal, PermissionState, SidebarSection, TaskQueueItem, TaskStatus,
-    TuiApp, View, ViewMode,
+    AppLifecycleState, ConfirmModal, OverridesModal, PermissionState, SidebarSection,
+    TaskQueueItem, TaskStatus, TuiApp, View, ViewMode,
 };
 use crate::kitty::{placeholder_symbol, IconPlacement};
 
@@ -66,7 +66,7 @@ pub fn render_with_placeholders(
                         scroll,
                         permissions: &permissions,
                         kitty_supported: app.kitty_supported() && !overlay_open,
-                        uninstalling: app.is_uninstall_pending(&entry.id),
+                        lifecycle_state: app.app_lifecycle_state(&entry),
                         placeholder_ids: bg_placeholders,
                     },
                 )
@@ -1399,7 +1399,7 @@ struct DetailRenderContext<'a> {
     scroll: u16,
     permissions: &'a PermissionState,
     kitty_supported: bool,
-    uninstalling: bool,
+    lifecycle_state: AppLifecycleState,
     placeholder_ids: Option<&'a HashMap<PathBuf, u8>>,
 }
 
@@ -1453,15 +1453,41 @@ fn render_detail(
     .alignment(Alignment::Right);
     frame.render_widget(scroll_hints, top_bar[1]);
 
-    let badge = if let Some(inst) = &entry.installed {
-        Span::styled(
-            format!(" [Installed {}] ", inst.version),
+    let badge = match ctx.lifecycle_state {
+        AppLifecycleState::Installed => {
+            let ver = entry
+                .installed
+                .as_ref()
+                .map(|i| i.version.as_str())
+                .unwrap_or("");
+            Span::styled(
+                format!(" [Installed {ver}] "),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }
+        AppLifecycleState::Installing => Span::styled(
+            " [Installing...] ",
             Style::default()
-                .fg(Color::Green)
+                .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(" [Not installed] ", Style::default().fg(Color::DarkGray))
+        ),
+        AppLifecycleState::Queued => Span::styled(
+            " [Queued] ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        AppLifecycleState::Uninstalling => Span::styled(
+            " [Uninstalling...] ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        AppLifecycleState::NotInstalled => {
+            Span::styled(" [Not installed] ", Style::default().fg(Color::DarkGray))
+        }
     };
 
     let header_block = Block::default()
@@ -1471,12 +1497,12 @@ fn render_detail(
     let header_inner = header_block.inner(chunks[1]);
     frame.render_widget(header_block, chunks[1]);
 
-    let (action_label, action_color) = if ctx.uninstalling {
-        ("Uninstalling...", Color::DarkGray)
-    } else if entry.installed.is_some() {
-        ("Uninstall (Enter)", Color::Yellow)
-    } else {
-        ("Install (Enter)", Color::Green)
+    let (action_label, action_color) = match ctx.lifecycle_state {
+        AppLifecycleState::NotInstalled => ("Install (Enter)", Color::Green),
+        AppLifecycleState::Installing => ("Installing", Color::DarkGray),
+        AppLifecycleState::Queued => ("Queued", Color::DarkGray),
+        AppLifecycleState::Uninstalling => ("Uninstalling...", Color::DarkGray),
+        AppLifecycleState::Installed => ("Uninstall (Enter)", Color::Yellow),
     };
     let action_btn_width = (action_label.len() as u16 + 4).min(header_inner.width / 2);
 
@@ -2468,5 +2494,48 @@ mod tests {
             !txt.contains('\u{10EEEE}'),
             "background placeholders must be suppressed under ConfirmModal:\n{txt}"
         );
+    }
+
+    #[test]
+    fn ui_detail_shows_disabled_installing_button_when_app_is_installing() {
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut app = TuiApp::new_with_kitty(false);
+        app.apply_worker_event(WorkerEvent::CatalogLoaded {
+            apps: vec![AppEntry {
+                id: "com.google.Chrome".into(),
+                name: "Google Chrome".into(),
+                summary: "Browser".into(),
+                description: String::new(),
+                developer: None,
+                license: None,
+                homepage: None,
+                latest_version: Some("158.0".into()),
+                download_size: None,
+                installed_size: None,
+                runtime: None,
+                categories: vec![],
+                icon_name: None,
+                icons_dir: None,
+                remote: "flathub".into(),
+                scope: InstallScope::System,
+                verified: false,
+                monthly_downloads: None,
+                installed: None,
+            }],
+            remotes: vec![],
+            warnings: vec![],
+        });
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.apply_worker_event(WorkerEvent::OpStarted { task_id: 1 });
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+
+        terminal.draw(|f| { let _ = render(f, &mut app); }).unwrap();
+        let txt = buffer_text(&terminal);
+        assert!(txt.contains("[Installing...]"), "detail:\n{txt}");
+        assert!(txt.contains("Installing"), "detail:\n{txt}");
+        assert!(!txt.contains("Install (Enter)"), "detail must disable Install button:\n{txt}");
     }
 }
