@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>License:</strong> GNU GPL v2 (or later) · <strong>Author:</strong> Phạm Minh Duy (<code>whilnew</code>)
+  <strong>License:</strong> GNU GPL v2 (or later) · <strong>Author:</strong> Whilnew
 </p>
 
 ---
